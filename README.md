@@ -50,7 +50,7 @@ Upload/
 
 Part of the local 3D printing automation suite:
 - [`blank-generator`](https://github.com/nsiqua/blank-generator) — Hollows raw sculptures into `BLANKv1` urn blanks + lids
-- [`base-engraver`](https://github.com/nsiqua/base-engraver) — Engraves custom names onto scaled urn bases
+- [`pet-urn-customizer`](https://github.com/nsiqua/pet-urn-customizer) — **Pet Urn Customizer**: engraves custom names onto scaled urn bases
 - [`bambu-3mf-generator`](https://github.com/nsiqua/bambu-3mf-generator) — Packages editable Bambu Studio `.3mf` projects
 - [`bulk-3mf-generator`](https://github.com/nsiqua/bulk-3mf-generator) — Batch-generates weight-scaled `.3mf` files directly into `<Breed>/Upload/`
 - **`makerworld-upload-assistant`** — Automates uploading those `Upload/` folders to MakerWorld
