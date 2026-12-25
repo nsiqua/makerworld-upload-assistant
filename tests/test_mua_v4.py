@@ -614,5 +614,76 @@ class TestV3DomAndSteps(unittest.TestCase):
         self.assertEqual(data["d"], "")
 
 
+class TestBridgeScannerAndPipeline(unittest.TestCase):
+    """Contract and quality checks for src/07..09."""
+
+    def test_studio_bridge_endpoints_and_headers(self) -> None:
+        code = (SRC_DIR / "07_studio_bridge.js").read_text(encoding="utf-8")
+        for token in (
+            "GM_xmlhttpRequest",
+            "X-MUA-Version",
+            "/api/mw/status?ping=1",
+            "/api/mw/queue",
+            "/api/mw/bundle/",
+            "/status",
+            "downloadAssetAsFile",
+            "buildPayloadFromListing",
+            "fetchStudioPayload",
+            "https://makerworld.com/",
+            "markdownToEditorHtml",
+        ):
+            self.assertIn(token, code, f"Missing bridge token: {token}")
+
+    def test_folder_scanner_supports_listing_and_urn(self) -> None:
+        code = (SRC_DIR / "08_folder_scanner.js").read_text(encoding="utf-8")
+        for token in (
+            "scanUploadDirectory",
+            "buildPayloadFromFolder",
+            "folder_listing",
+            "folder_urn",
+            "listing\\.json",
+            "parse3mfMetadata",
+            "generateUrnWriteups",
+            "DEFAULT_BOM_FILAMENTS",
+            "PERMISSION_REQUIRED",
+        ):
+            self.assertIn(token, code, f"Missing folder scanner token: {token}")
+
+    def test_pipeline_persistence_statuses_and_autodrain(self) -> None:
+        code = (SRC_DIR / "09_pipeline.js").read_text(encoding="utf-8")
+        for token in (
+            "STORE_KEYS.pipeline",
+            "loadPipeline",
+            "savePipeline",
+            "clearPipeline",
+            "stopPipeline",
+            "runPipelineOnCurrentPage",
+            "startStudioItem",
+            "startAutoDrain",
+            "resumePipelineIfActive",
+            '"DRAFT"',
+            '"PUBLISHED"',
+            '"FAILED"',
+            "CREATOR_UPLOAD_NEW_URL",
+        ):
+            self.assertIn(token, code, f"Missing pipeline token: {token}")
+
+    def test_bridge_scanner_pipeline_limits_and_safety(self) -> None:
+        for fname in ("07_studio_bridge.js", "08_folder_scanner.js", "09_pipeline.js"):
+            code = (SRC_DIR / fname).read_text(encoding="utf-8")
+            for lineno, line in enumerate(code.splitlines(), start=1):
+                self.assertLessEqual(
+                    len(line), 100, f"{fname}:{lineno} exceeds 100 chars ({len(line)})"
+                )
+            for banned in ("innerHTML", "eval(", "new Function", "instanceof"):
+                self.assertNotIn(banned, code, f"Banned token {banned!r} in {fname}")
+            funcs = _measure_js_functions(code)
+            self.assertTrue(funcs, f"No functions parsed in {fname}")
+            for fn_name, count in funcs:
+                self.assertLess(
+                    count, 50, f"{fname}:{fn_name} is {count} lines (must be < 50)"
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
