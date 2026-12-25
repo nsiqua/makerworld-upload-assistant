@@ -21,15 +21,19 @@
     return { draftId, url, finalAction };
   }
 
-  function bodyContainsText(regex) {
-    const text = document.body ? (document.body.innerText || document.body.textContent || "") : "";
-    return regex.test(text);
+  const NEXT_BTN_RE = /^\s*next(?:\s*→)?\s*$/i;
+  const SLICE_FAIL_RE = /slice failed|failed to slice|upload failed/i;
+
+  function isStep1Sliced(file3mf) {
+    if (!pageContainsText(/Sliced successfully/i)) return false;
+    const name = file3mf && file3mf.name ? String(file3mf.name).trim() : "";
+    return !name || pageContainsText(new RegExp(escapeRegExp(name), "i"));
   }
 
   async function clickNextAndWaitStage(targetStage, ctx, timeoutMs = 45000) {
     guardAbort(ctx);
     const nextBtn = await waitUntil(
-      () => findButtonByText(/^\s*next\s*$/i, document, { enabledOnly: true }),
+      () => findButtonByText(NEXT_BTN_RE, document, { enabledOnly: true }),
       { timeoutMs: 15000, label: "Next button not enabled", isAborted: ctx && ctx.isAborted }
     );
     nextBtn.click();
@@ -43,9 +47,9 @@
   async function runStep1Files(payload, ctx = {}) {
     guardAbort(ctx);
     const files = payload && payload.files ? payload.files : {};
-    if (bodyContainsText(/Sliced successfully/i) &&
-      findButtonByText(/^\s*next\s*$/i, document, { enabledOnly: true })) {
-      logStep(ctx, "Step 1/4: Already sliced; advancing to Model Information...");
+    if (isStep1Sliced(files.file3mf) &&
+      findButtonByText(NEXT_BTN_RE, document, { enabledOnly: true })) {
+      logStep(ctx, "Step 1/4: File already sliced; advancing to Model Information...");
       await clickNextAndWaitStage("step2_info", ctx, 45000);
       return buildStepResult(ctx);
     }
@@ -57,12 +61,21 @@
       { timeoutMs: 15000, label: "Step 1 file input not found", isAborted: ctx.isAborted }
     );
     injectFilesToInput(input, [files.file3mf]);
-    logStep(ctx, "Step 1/4: Waiting for 'Sliced successfully'...");
+    logStep(ctx, "Step 1/4: Waiting for MakerWorld slicing to finish...");
     await waitUntil(
-      () => bodyContainsText(/Sliced successfully/i) &&
-        findButtonByText(/^\s*next\s*$/i, document, { enabledOnly: true }),
+      () => {
+        if (pageContainsText(SLICE_FAIL_RE)) {
+          throw new Error("MakerWorld .3mf slice/upload failed");
+        }
+        return Boolean(
+          isStep1Sliced(files.file3mf) &&
+          findButtonByText(NEXT_BTN_RE, document, { enabledOnly: true })
+        );
+      },
       { timeoutMs: 180000, intervalMs: 500, label: "Slicing timed out", isAborted: ctx.isAborted }
     );
+    await sleep(400);
+    logStep(ctx, "Step 1/4: Slicing finished; clicking Next...");
     await clickNextAndWaitStage("step2_info", ctx, 45000);
     const res = buildStepResult(ctx);
     logStep(ctx, `Step 1/4 complete (draftId=${res.draftId || "pending"}).`);
@@ -173,7 +186,8 @@
     await uploadRealPhotosOrdered(inputs.realPhotos, files.realMain, files.realOthers, ctx);
     const title = String(payload.title || "").trim().slice(0, MAX_TITLE_LEN);
     if (title) {
-      const titleInput = findControlNearLabel(/\*?\s*model name/i, "input", document, 5);
+      const titleInput = findControlNearLabel(/\*?\s*model name/i, "input", document, 5)
+        || findVisibleInputByPlaceholder(/Give your model a good name/i, document);
       if (titleInput) setNativeInputValue(titleInput, title);
     }
     if (payload.category) await selectMuiCategory(payload.category, ctx.isAborted);
@@ -331,7 +345,7 @@
       pubBtn.click();
       await waitUntil(
         () => getRouteStage(window.location.pathname) !== "step4_publish" ||
-          bodyContainsText(/published|submitted|under review/i),
+          pageContainsText(/published|submitted|under review/i),
         { timeoutMs: 45000, intervalMs: 350, label: "Publish confirmation timed out",
           isAborted: ctx.isAborted }
       );
@@ -343,7 +357,7 @@
     );
     saveBtn.click();
     await waitUntil(
-      () => bodyContainsText(/Saved successfully/i),
+      () => pageContainsText(/Saved successfully/i),
       { timeoutMs: 45000, intervalMs: 300, label: "Save confirmation timed out",
         isAborted: ctx.isAborted }
     );

@@ -13,6 +13,37 @@
     return Boolean(el && el.closest && el.closest(`#${ROOT_ID}`));
   }
 
+  function pageContainsText(regex) {
+    if (!document.body) return false;
+    for (const child of document.body.children) {
+      if (child.id === ROOT_ID || isOwnUi(child)) continue;
+      const txt = typeof child.innerText === "string"
+        ? child.innerText
+        : (child.textContent || "");
+      if (txt && regex.test(txt)) return true;
+    }
+    return false;
+  }
+
+  function isUsableUploadFileInput(inp) {
+    return Boolean(
+      inp &&
+      !isOwnUi(inp) &&
+      !inp.classList.contains("ck-hidden") &&
+      !(inp.closest && inp.closest(".ck, .ck-editor, .ck-toolbar"))
+    );
+  }
+
+  function findVisibleInputByPlaceholder(subRe, scope) {
+    const root = scope || document;
+    for (const inp of root.querySelectorAll("input")) {
+      if (!isVisible(inp)) continue;
+      const ph = String(inp.getAttribute("placeholder") || inp.placeholder || "");
+      if (ph && subRe.test(ph)) return inp;
+    }
+    return null;
+  }
+
   function isVisible(el) {
     if (!el || isOwnUi(el) || !el.isConnected) return false;
     const style = window.getComputedStyle(el);
@@ -155,7 +186,7 @@
     for (let depth = 0; depth < 4 && node && node !== document.body; depth++) {
       const inputs = node.querySelectorAll('input[type="file"]');
       for (const inp of inputs) {
-        if (isOwnUi(inp) || inp.classList.contains("ck-hidden")) continue;
+        if (!isUsableUploadFileInput(inp)) continue;
         if (usedSet.has(inp) || Boolean(inp.multiple) !== Boolean(wantMultiple)) continue;
         usedSet.add(inp);
         return inp;
@@ -167,7 +198,7 @@
 
   function assignRemainingFileInputs(slots, usedSet) {
     const all = [...document.querySelectorAll('input[type="file"]')].filter(
-      (inp) => !isOwnUi(inp) && !inp.classList.contains("ck-hidden") && !usedSet.has(inp)
+      (inp) => isUsableUploadFileInput(inp) && !usedSet.has(inp)
     );
     const singles = all.filter((inp) => !inp.multiple);
     const multis = all.filter((inp) => Boolean(inp.multiple));
@@ -279,7 +310,8 @@
     const keyword = String(cat.searchKeyword || name || "").trim();
     if (!keyword) throw new Error("Missing category name");
     const input = await waitUntil(
-      () => findControlNearLabel(/\*?\s*category/i, "input", document, 6),
+      () => findControlNearLabel(/\*?\s*category/i, "input", document, 6)
+        || findVisibleInputByPlaceholder(/category keyword/i, document),
       { timeoutMs: 10000, label: "Category input not found", isAborted }
     );
     input.click();
@@ -325,7 +357,7 @@
     setNativeInputValue(input, tag);
     await sleep(200);
     if (isAborted && isAborted()) throw new Error("Aborted");
-    const exactRe = new RegExp(`^\\s*${escapeRegExp(tag)}\\s*$`, "i");
+    const exactRe = new RegExp(`^\\s*${escapeRegExp(tag)}\\s*(?:\\(\\d+\\))?\\s*$`, "i");
     const opt = findMatchingListboxOption(exactRe);
     if (opt) {
       opt.click();
@@ -339,7 +371,8 @@
     const list = dedupeStrings(Array.isArray(tags) ? tags : []).slice(0, MAX_V3_TAGS);
     if (!list.length) return 0;
     const input = await waitUntil(
-      () => findControlNearLabel(/\btags\b/i, "input", document, 6),
+      () => findControlNearLabel(/\btags\b/i, "input", document, 6)
+        || findVisibleInputByPlaceholder(/separate tags/i, document),
       { timeoutMs: 10000, label: "Tags input not found", isAborted }
     );
     const existing = getExistingTagTexts(document);

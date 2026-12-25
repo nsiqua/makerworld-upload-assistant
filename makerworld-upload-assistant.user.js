@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MakerWorld Model Upload Assistant
 // @namespace    mw-pet-urn-tag-studio
-// @version      4.0.0
+// @version      4.0.1
 // @description  Creator Center v3 uploader for Studio Doorbell Covers and Pet Memorial Urns.
 // @match        https://makerworld.com/*
 // @grant        GM_xmlhttpRequest
@@ -1480,6 +1480,37 @@ const STORE_KEYS = {
     return Boolean(el && el.closest && el.closest(`#${ROOT_ID}`));
   }
 
+  function pageContainsText(regex) {
+    if (!document.body) return false;
+    for (const child of document.body.children) {
+      if (child.id === ROOT_ID || isOwnUi(child)) continue;
+      const txt = typeof child.innerText === "string"
+        ? child.innerText
+        : (child.textContent || "");
+      if (txt && regex.test(txt)) return true;
+    }
+    return false;
+  }
+
+  function isUsableUploadFileInput(inp) {
+    return Boolean(
+      inp &&
+      !isOwnUi(inp) &&
+      !inp.classList.contains("ck-hidden") &&
+      !(inp.closest && inp.closest(".ck, .ck-editor, .ck-toolbar"))
+    );
+  }
+
+  function findVisibleInputByPlaceholder(subRe, scope) {
+    const root = scope || document;
+    for (const inp of root.querySelectorAll("input")) {
+      if (!isVisible(inp)) continue;
+      const ph = String(inp.getAttribute("placeholder") || inp.placeholder || "");
+      if (ph && subRe.test(ph)) return inp;
+    }
+    return null;
+  }
+
   function isVisible(el) {
     if (!el || isOwnUi(el) || !el.isConnected) return false;
     const style = window.getComputedStyle(el);
@@ -1622,7 +1653,7 @@ const STORE_KEYS = {
     for (let depth = 0; depth < 4 && node && node !== document.body; depth++) {
       const inputs = node.querySelectorAll('input[type="file"]');
       for (const inp of inputs) {
-        if (isOwnUi(inp) || inp.classList.contains("ck-hidden")) continue;
+        if (!isUsableUploadFileInput(inp)) continue;
         if (usedSet.has(inp) || Boolean(inp.multiple) !== Boolean(wantMultiple)) continue;
         usedSet.add(inp);
         return inp;
@@ -1634,7 +1665,7 @@ const STORE_KEYS = {
 
   function assignRemainingFileInputs(slots, usedSet) {
     const all = [...document.querySelectorAll('input[type="file"]')].filter(
-      (inp) => !isOwnUi(inp) && !inp.classList.contains("ck-hidden") && !usedSet.has(inp)
+      (inp) => isUsableUploadFileInput(inp) && !usedSet.has(inp)
     );
     const singles = all.filter((inp) => !inp.multiple);
     const multis = all.filter((inp) => Boolean(inp.multiple));
@@ -1746,7 +1777,8 @@ const STORE_KEYS = {
     const keyword = String(cat.searchKeyword || name || "").trim();
     if (!keyword) throw new Error("Missing category name");
     const input = await waitUntil(
-      () => findControlNearLabel(/\*?\s*category/i, "input", document, 6),
+      () => findControlNearLabel(/\*?\s*category/i, "input", document, 6)
+        || findVisibleInputByPlaceholder(/category keyword/i, document),
       { timeoutMs: 10000, label: "Category input not found", isAborted }
     );
     input.click();
@@ -1792,7 +1824,7 @@ const STORE_KEYS = {
     setNativeInputValue(input, tag);
     await sleep(200);
     if (isAborted && isAborted()) throw new Error("Aborted");
-    const exactRe = new RegExp(`^\\s*${escapeRegExp(tag)}\\s*$`, "i");
+    const exactRe = new RegExp(`^\\s*${escapeRegExp(tag)}\\s*(?:\\(\\d+\\))?\\s*$`, "i");
     const opt = findMatchingListboxOption(exactRe);
     if (opt) {
       opt.click();
@@ -1806,7 +1838,8 @@ const STORE_KEYS = {
     const list = dedupeStrings(Array.isArray(tags) ? tags : []).slice(0, MAX_V3_TAGS);
     if (!list.length) return 0;
     const input = await waitUntil(
-      () => findControlNearLabel(/\btags\b/i, "input", document, 6),
+      () => findControlNearLabel(/\btags\b/i, "input", document, 6)
+        || findVisibleInputByPlaceholder(/separate tags/i, document),
       { timeoutMs: 10000, label: "Tags input not found", isAborted }
     );
     const existing = getExistingTagTexts(document);
@@ -1983,15 +2016,19 @@ const STORE_KEYS = {
     return { draftId, url, finalAction };
   }
 
-  function bodyContainsText(regex) {
-    const text = document.body ? (document.body.innerText || document.body.textContent || "") : "";
-    return regex.test(text);
+  const NEXT_BTN_RE = /^\s*next(?:\s*→)?\s*$/i;
+  const SLICE_FAIL_RE = /slice failed|failed to slice|upload failed/i;
+
+  function isStep1Sliced(file3mf) {
+    if (!pageContainsText(/Sliced successfully/i)) return false;
+    const name = file3mf && file3mf.name ? String(file3mf.name).trim() : "";
+    return !name || pageContainsText(new RegExp(escapeRegExp(name), "i"));
   }
 
   async function clickNextAndWaitStage(targetStage, ctx, timeoutMs = 45000) {
     guardAbort(ctx);
     const nextBtn = await waitUntil(
-      () => findButtonByText(/^\s*next\s*$/i, document, { enabledOnly: true }),
+      () => findButtonByText(NEXT_BTN_RE, document, { enabledOnly: true }),
       { timeoutMs: 15000, label: "Next button not enabled", isAborted: ctx && ctx.isAborted }
     );
     nextBtn.click();
@@ -2005,9 +2042,9 @@ const STORE_KEYS = {
   async function runStep1Files(payload, ctx = {}) {
     guardAbort(ctx);
     const files = payload && payload.files ? payload.files : {};
-    if (bodyContainsText(/Sliced successfully/i) &&
-      findButtonByText(/^\s*next\s*$/i, document, { enabledOnly: true })) {
-      logStep(ctx, "Step 1/4: Already sliced; advancing to Model Information...");
+    if (isStep1Sliced(files.file3mf) &&
+      findButtonByText(NEXT_BTN_RE, document, { enabledOnly: true })) {
+      logStep(ctx, "Step 1/4: File already sliced; advancing to Model Information...");
       await clickNextAndWaitStage("step2_info", ctx, 45000);
       return buildStepResult(ctx);
     }
@@ -2019,12 +2056,21 @@ const STORE_KEYS = {
       { timeoutMs: 15000, label: "Step 1 file input not found", isAborted: ctx.isAborted }
     );
     injectFilesToInput(input, [files.file3mf]);
-    logStep(ctx, "Step 1/4: Waiting for 'Sliced successfully'...");
+    logStep(ctx, "Step 1/4: Waiting for MakerWorld slicing to finish...");
     await waitUntil(
-      () => bodyContainsText(/Sliced successfully/i) &&
-        findButtonByText(/^\s*next\s*$/i, document, { enabledOnly: true }),
+      () => {
+        if (pageContainsText(SLICE_FAIL_RE)) {
+          throw new Error("MakerWorld .3mf slice/upload failed");
+        }
+        return Boolean(
+          isStep1Sliced(files.file3mf) &&
+          findButtonByText(NEXT_BTN_RE, document, { enabledOnly: true })
+        );
+      },
       { timeoutMs: 180000, intervalMs: 500, label: "Slicing timed out", isAborted: ctx.isAborted }
     );
+    await sleep(400);
+    logStep(ctx, "Step 1/4: Slicing finished; clicking Next...");
     await clickNextAndWaitStage("step2_info", ctx, 45000);
     const res = buildStepResult(ctx);
     logStep(ctx, `Step 1/4 complete (draftId=${res.draftId || "pending"}).`);
@@ -2135,7 +2181,8 @@ const STORE_KEYS = {
     await uploadRealPhotosOrdered(inputs.realPhotos, files.realMain, files.realOthers, ctx);
     const title = String(payload.title || "").trim().slice(0, MAX_TITLE_LEN);
     if (title) {
-      const titleInput = findControlNearLabel(/\*?\s*model name/i, "input", document, 5);
+      const titleInput = findControlNearLabel(/\*?\s*model name/i, "input", document, 5)
+        || findVisibleInputByPlaceholder(/Give your model a good name/i, document);
       if (titleInput) setNativeInputValue(titleInput, title);
     }
     if (payload.category) await selectMuiCategory(payload.category, ctx.isAborted);
@@ -2293,7 +2340,7 @@ const STORE_KEYS = {
       pubBtn.click();
       await waitUntil(
         () => getRouteStage(window.location.pathname) !== "step4_publish" ||
-          bodyContainsText(/published|submitted|under review/i),
+          pageContainsText(/published|submitted|under review/i),
         { timeoutMs: 45000, intervalMs: 350, label: "Publish confirmation timed out",
           isAborted: ctx.isAborted }
       );
@@ -2305,7 +2352,7 @@ const STORE_KEYS = {
     );
     saveBtn.click();
     await waitUntil(
-      () => bodyContainsText(/Saved successfully/i),
+      () => pageContainsText(/Saved successfully/i),
       { timeoutMs: 45000, intervalMs: 300, label: "Save confirmation timed out",
         isAborted: ctx.isAborted }
     );
@@ -2333,7 +2380,7 @@ const STORE_KEYS = {
 
   // --- Studio Publish Bridge Client (http://127.0.0.1:8010/api/mw/*) ---
   const MW_URL_PREFIX = "https://makerworld.com/";
-  const MUA_CLIENT_VERSION = "4.0.0";
+  const MUA_CLIENT_VERSION = "4.0.1";
 
   function buildStudioUrl(path) {
     const raw = String(path || "");
@@ -3693,7 +3740,7 @@ const STORE_KEYS = {
     const head = makeEl("div", "mua-head");
     const left = makeEl("div", "mua-row");
     const stepPill = makeEl("span", "mua-step", "Idle");
-    left.append(makeEl("span", "mua-head-title", "MUA v4.0"), stepPill);
+    left.append(makeEl("span", "mua-head-title", "MUA v4.0.1"), stepPill);
     const collapseBtn = makeBtn("-", "", () => {
       const hidden = body.classList.toggle("mua-hidden");
       tabBar.classList.toggle("mua-hidden", hidden);

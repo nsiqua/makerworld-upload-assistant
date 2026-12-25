@@ -225,7 +225,7 @@ class TestBuildAndHeader(unittest.TestCase):
         bundle_b = build.build_bundle(REPO_ROOT)
         self.assertEqual(bundle_a, bundle_b)
         self.assertTrue(bundle_a.startswith("// ==UserScript==\n"))
-        self.assertIn("@version      4.0.0", bundle_a)
+        self.assertIn("@version      4.0.1", bundle_a)
         for directive in (
             "@name         MakerWorld Model Upload Assistant",
             "@namespace    mw-pet-urn-tag-studio",
@@ -495,6 +495,29 @@ class TestV3DomAndSteps(unittest.TestCase):
             "runStep4Publish",
         ):
             self.assertRegex(text, rf"\basync\s+function\s+{fn}\b")
+
+    def test_page_text_excludes_own_ui_and_step2_dom_hardening(self) -> None:
+        dom_text = (SRC_DIR / "05_v3_dom.js").read_text(encoding="utf-8")
+        steps_text = (SRC_DIR / "06_v3_steps.js").read_text(encoding="utf-8")
+        self.assertIn("function pageContainsText", dom_text)
+        self.assertIn("ROOT_ID", dom_text)
+        self.assertIn("isOwnUi", dom_text)
+        self.assertNotIn("bodyContainsText", steps_text)
+        self.assertIn("pageContainsText", steps_text)
+        self.assertNotIn("Waiting for 'Sliced successfully'", steps_text)
+        self.assertIn("function isStep1Sliced", steps_text)
+        self.assertIn("NEXT_BTN_RE", steps_text)
+        self.assertIn("function isUsableUploadFileInput", dom_text)
+        self.assertIn('.closest(".ck, .ck-editor, .ck-toolbar")', dom_text)
+        self.assertIn("function findVisibleInputByPlaceholder", dom_text)
+        self.assertIn("category keyword", dom_text)
+        self.assertIn("separate tags", dom_text)
+        self.assertIn("Give your model a good name", steps_text)
+        self.assertIn(r"(?:\\(\\d+\\))?", dom_text)
+        tag_re = re.compile(r"^\s*" + re.escape("doorbell") + r"\s*(?:\(\d+\))?\s*$", re.I)
+        self.assertTrue(tag_re.match("doorbell(884)"))
+        self.assertTrue(tag_re.match("doorbell"))
+        self.assertFalse(tag_re.match("doorbell mount"))
 
     def test_route_stage_and_draft_id_regexes(self) -> None:
         text = (SRC_DIR / "05_v3_dom.js").read_text(encoding="utf-8")
