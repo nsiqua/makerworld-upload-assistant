@@ -41,6 +41,26 @@
     window.addEventListener("popstate", () => setTimeout(onChange, 120));
   }
 
+  let studioPollInFlight = false;
+
+  async function pollStudioWatch() {
+    if (studioPollInFlight || isPipelineRunning()) return;
+    studioPollInFlight = true;
+    try {
+      const snap = await refreshStudioPane(false);
+      if (!snap || !isAutoDrainArmed() || isPipelineRunning()) return;
+      const cur = loadPipeline();
+      if (cur && cur.active) return;
+      const first = snap.queue && Array.isArray(snap.queue.ready) ? snap.queue.ready[0] : null;
+      if (first && first.slug) {
+        appendLog(`Auto-Drain detected READY '${first.slug}' — starting upload...`);
+        await startStudioItem(first.slug, getStoredFinalAction(), true, appendLog);
+      }
+    } finally {
+      studioPollInFlight = false;
+    }
+  }
+
   function runBackgroundMwSync() {
     syncStudioDraftsWithMakerWorld(appendLog, { verbose: false })
       .then((tally) => {
@@ -55,6 +75,7 @@
     if (!shouldMountOnPage()) return;
     mountUI();
     updateStepPill();
+    updateAutoDrainButton();
     installManualPublishObserver(appendLog);
     hookHistoryRouteChanges(() => {
       updateStepPill();
@@ -62,6 +83,9 @@
       if (getRouteStage() === "publish_manage") runBackgroundMwSync();
     });
     setInterval(updateStepPill, 2000);
+    setInterval(() => {
+      pollStudioWatch().catch(() => {});
+    }, STUDIO_POLL_MS);
     refreshStudioPane(true).then(() => runBackgroundMwSync());
     setTimeout(() => {
       resumePipelineIfActive(appendLog).catch((e) => appendLog(`Resume error: ${e.message}`));

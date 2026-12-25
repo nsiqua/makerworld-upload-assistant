@@ -277,12 +277,21 @@
       uiState.studioStatus.style.color = "#51cf66";
       renderStudioQueueItems(q || {});
       if (autoSwitch && uiState.studioConnected) switchTab("studio");
+      return { status: st, queue: q };
     } catch {
       uiState.studioConnected = false;
       uiState.studioStatus.textContent = "Studio: Offline (start run.bat or use Folder tab)";
       uiState.studioStatus.style.color = "#fcc419";
       if (autoSwitch) switchTab("folder");
+      return null;
     }
+  }
+
+  function updateAutoDrainButton() {
+    if (!uiState || !uiState.autoDrainBtn) return;
+    const on = isAutoDrainArmed();
+    uiState.autoDrainBtn.textContent = on ? "Auto-Drain: ON" : "Auto-Drain";
+    uiState.autoDrainBtn.className = on ? "mua-btn ok" : "mua-btn";
   }
 
   function buildStudioSyncBtn() {
@@ -318,7 +327,7 @@
       } catch (e) { appendLog(`Error: ${e.message}`); }
     });
     const drain = makeBtn("Auto-Drain", "ok", () => {
-      startAutoDrain(getStoredFinalAction(), appendLog)
+      toggleAutoDrain(getStoredFinalAction(), appendLog)
         .catch((e) => appendLog(`Error: ${e.message}`));
     });
     const stop = makeBtn("Stop", "danger", () => stopPipeline(appendLog));
@@ -334,9 +343,11 @@
     const logBox = makeEl("div", "mua-log", "Ready.");
     uiState.logBoxes.push(logBox);
     uiState.studioStatus = status;
+    uiState.autoDrainBtn = drain;
     uiState.studioReadyList = readyList;
     uiState.studioDraftSummary = draftSummary;
     uiState.studioDraftList = draftList;
+    updateAutoDrainButton();
     pane.append(topRow, buildFinalActionRow("studio"), actions, readyList, draftDetails, logBox);
     return pane;
   }
@@ -671,7 +682,7 @@
     const head = makeEl("div", "mua-head");
     const left = makeEl("div", "mua-row");
     const stepPill = makeEl("span", "mua-step", "Idle");
-    left.append(makeEl("span", "mua-head-title", "MUA v4.1.0"), stepPill);
+    left.append(makeEl("span", "mua-head-title", "MUA v4.1.1"), stepPill);
     const collapseBtn = makeBtn("-", "", () => {
       const hidden = body.classList.toggle("mua-hidden");
       tabBar.classList.toggle("mua-hidden", hidden);

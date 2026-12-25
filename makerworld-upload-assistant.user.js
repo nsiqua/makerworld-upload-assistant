@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MakerWorld Model Upload Assistant
 // @namespace    mw-pet-urn-tag-studio
-// @version      4.1.0
+// @version      4.1.1
 // @description  Creator Center v3 uploader for Studio Doorbell Covers and Pet Memorial Urns.
 // @match        https://makerworld.com/*
 // @grant        GM_xmlhttpRequest
@@ -14,6 +14,7 @@
 
 const STUDIO_BASE = "http://127.0.0.1:8010";
 const CREATOR_UPLOAD_NEW_URL = "https://makerworld.com/en/my/creator-center/upload/new";
+const STUDIO_POLL_MS = 15000;
 const MAX_V3_TAGS = 10;
 const MAX_TITLE_LEN = 50;
 const MAX_PROFILE_NAME_LEN = 50;
@@ -42,7 +43,8 @@ const DEFAULT_BOM_FILAMENTS = [
 const STORE_KEYS = {
   pipeline: "dcs_mua_v4_pipeline",
   panelPos: "dcs_mua_v4_panel_pos",
-  finalAction: "dcs_mua_v4_final_action"
+  finalAction: "dcs_mua_v4_final_action",
+  autoDrain: "dcs_mua_v4_auto_drain"
 };
 
 (() => {
@@ -2523,7 +2525,7 @@ const STORE_KEYS = {
 
   // --- Studio Publish Bridge Client (http://127.0.0.1:8010/api/mw/*) ---
   const MW_URL_PREFIX = "https://makerworld.com/";
-  const MUA_CLIENT_VERSION = "4.1.0";
+  const MUA_CLIENT_VERSION = "4.1.1";
 
   function buildStudioUrl(path) {
     const raw = String(path || "");
@@ -3214,13 +3216,23 @@ const STORE_KEYS = {
     return pipelineRunning;
   }
 
+  function isAutoDrainArmed() {
+    return Boolean(gmGet(STORE_KEYS.autoDrain, false));
+  }
+
+  function setAutoDrainArmed(on) {
+    gmSet(STORE_KEYS.autoDrain, Boolean(on));
+    if (typeof updateAutoDrainButton === "function") updateAutoDrainButton();
+  }
+
   function stopPipeline(logFn) {
     pipelineAborted = true;
+    setAutoDrainArmed(false);
     const cur = loadPipeline();
     if (cur) {
       savePipeline({ ...cur, active: false, autoDrain: false });
     }
-    if (logFn) logFn("Pipeline stopped.");
+    if (logFn) logFn("Pipeline & Auto-Drain stopped.");
   }
 
   function getStoredFinalAction() {
@@ -3298,7 +3310,7 @@ const STORE_KEYS = {
       });
     }
     if (logFn) logFn(`Completed '${state.slug}' as ${finalStatus}.`);
-    if (state.autoDrain && state.source === "studio") {
+    if ((state.autoDrain || isAutoDrainArmed()) && state.source === "studio") {
       const queue = await fetchStudioQueue();
       const next = queue && Array.isArray(queue.ready) ? queue.ready[0] : null;
       if (next && next.slug) {
@@ -3312,7 +3324,10 @@ const STORE_KEYS = {
         window.location.href = CREATOR_UPLOAD_NEW_URL;
         return;
       }
-      if (logFn) logFn("Auto-Drain complete — no more ready listings.");
+      clearPipeline();
+      if (logFn) logFn("Auto-Drain: queue empty — watching Studio for new READY listings...");
+      if (typeof refreshStudioPane === "function") await refreshStudioPane(false);
+      return;
     }
     clearPipeline();
   }
@@ -3320,6 +3335,7 @@ const STORE_KEYS = {
   async function handlePipelineFailure(state, err, logFn) {
     const msg = err && err.message ? err.message : String(err);
     if (msg === "Aborted") {
+      setAutoDrainArmed(false);
       savePipeline({ ...state, active: false, autoDrain: false });
       if (logFn) logFn("Pipeline aborted by user.");
       return;
@@ -3328,6 +3344,7 @@ const STORE_KEYS = {
       if (logFn) logFn("Folder permission needed; click Resume to continue.");
       return;
     }
+    setAutoDrainArmed(false);
     savePipeline({ ...state, active: false, autoDrain: false, lastError: msg });
     if (state.source === "studio" && state.slug) {
       await reportStudioMwStatus(state.slug, {
@@ -3372,7 +3389,7 @@ const STORE_KEYS = {
     cachedPayload = null;
     cachedSlug = "";
     savePipeline(state);
-    if (getRouteStage() === "step1_files") {
+    if (/\/upload\/new\/?$/i.test(String(window.location.pathname || ""))) {
       await runPipelineOnCurrentPage({ state, log: logFn });
       return;
     }
@@ -3381,14 +3398,26 @@ const STORE_KEYS = {
   }
 
   async function startAutoDrain(finalAction, logFn) {
+    setAutoDrainArmed(true);
     const queue = await fetchStudioQueue();
     const first = queue && Array.isArray(queue.ready) ? queue.ready[0] : null;
     if (!first || !first.slug) {
-      if (logFn) logFn("Studio queue is empty (no READY listings).");
+      if (logFn) logFn("Auto-Drain: ON — watching Studio every 15s for new READY listings...");
       return false;
     }
     await startStudioItem(first.slug, finalAction, true, logFn);
     return true;
+  }
+
+  async function toggleAutoDrain(finalAction, logFn) {
+    if (isAutoDrainArmed()) {
+      setAutoDrainArmed(false);
+      const cur = loadPipeline();
+      if (cur && cur.autoDrain) savePipeline({ ...cur, autoDrain: false });
+      if (logFn) logFn("Auto-Drain paused.");
+      return false;
+    }
+    return startAutoDrain(finalAction, logFn);
   }
 
   async function resumePipelineIfActive(logFn) {
@@ -3770,12 +3799,21 @@ const STORE_KEYS = {
       uiState.studioStatus.style.color = "#51cf66";
       renderStudioQueueItems(q || {});
       if (autoSwitch && uiState.studioConnected) switchTab("studio");
+      return { status: st, queue: q };
     } catch {
       uiState.studioConnected = false;
       uiState.studioStatus.textContent = "Studio: Offline (start run.bat or use Folder tab)";
       uiState.studioStatus.style.color = "#fcc419";
       if (autoSwitch) switchTab("folder");
+      return null;
     }
+  }
+
+  function updateAutoDrainButton() {
+    if (!uiState || !uiState.autoDrainBtn) return;
+    const on = isAutoDrainArmed();
+    uiState.autoDrainBtn.textContent = on ? "Auto-Drain: ON" : "Auto-Drain";
+    uiState.autoDrainBtn.className = on ? "mua-btn ok" : "mua-btn";
   }
 
   function buildStudioSyncBtn() {
@@ -3811,7 +3849,7 @@ const STORE_KEYS = {
       } catch (e) { appendLog(`Error: ${e.message}`); }
     });
     const drain = makeBtn("Auto-Drain", "ok", () => {
-      startAutoDrain(getStoredFinalAction(), appendLog)
+      toggleAutoDrain(getStoredFinalAction(), appendLog)
         .catch((e) => appendLog(`Error: ${e.message}`));
     });
     const stop = makeBtn("Stop", "danger", () => stopPipeline(appendLog));
@@ -3827,9 +3865,11 @@ const STORE_KEYS = {
     const logBox = makeEl("div", "mua-log", "Ready.");
     uiState.logBoxes.push(logBox);
     uiState.studioStatus = status;
+    uiState.autoDrainBtn = drain;
     uiState.studioReadyList = readyList;
     uiState.studioDraftSummary = draftSummary;
     uiState.studioDraftList = draftList;
+    updateAutoDrainButton();
     pane.append(topRow, buildFinalActionRow("studio"), actions, readyList, draftDetails, logBox);
     return pane;
   }
@@ -4164,7 +4204,7 @@ const STORE_KEYS = {
     const head = makeEl("div", "mua-head");
     const left = makeEl("div", "mua-row");
     const stepPill = makeEl("span", "mua-step", "Idle");
-    left.append(makeEl("span", "mua-head-title", "MUA v4.1.0"), stepPill);
+    left.append(makeEl("span", "mua-head-title", "MUA v4.1.1"), stepPill);
     const collapseBtn = makeBtn("-", "", () => {
       const hidden = body.classList.toggle("mua-hidden");
       tabBar.classList.toggle("mua-hidden", hidden);
@@ -4245,6 +4285,26 @@ const STORE_KEYS = {
     window.addEventListener("popstate", () => setTimeout(onChange, 120));
   }
 
+  let studioPollInFlight = false;
+
+  async function pollStudioWatch() {
+    if (studioPollInFlight || isPipelineRunning()) return;
+    studioPollInFlight = true;
+    try {
+      const snap = await refreshStudioPane(false);
+      if (!snap || !isAutoDrainArmed() || isPipelineRunning()) return;
+      const cur = loadPipeline();
+      if (cur && cur.active) return;
+      const first = snap.queue && Array.isArray(snap.queue.ready) ? snap.queue.ready[0] : null;
+      if (first && first.slug) {
+        appendLog(`Auto-Drain detected READY '${first.slug}' — starting upload...`);
+        await startStudioItem(first.slug, getStoredFinalAction(), true, appendLog);
+      }
+    } finally {
+      studioPollInFlight = false;
+    }
+  }
+
   function runBackgroundMwSync() {
     syncStudioDraftsWithMakerWorld(appendLog, { verbose: false })
       .then((tally) => {
@@ -4259,6 +4319,7 @@ const STORE_KEYS = {
     if (!shouldMountOnPage()) return;
     mountUI();
     updateStepPill();
+    updateAutoDrainButton();
     installManualPublishObserver(appendLog);
     hookHistoryRouteChanges(() => {
       updateStepPill();
@@ -4266,6 +4327,9 @@ const STORE_KEYS = {
       if (getRouteStage() === "publish_manage") runBackgroundMwSync();
     });
     setInterval(updateStepPill, 2000);
+    setInterval(() => {
+      pollStudioWatch().catch(() => {});
+    }, STUDIO_POLL_MS);
     refreshStudioPane(true).then(() => runBackgroundMwSync());
     setTimeout(() => {
       resumePipelineIfActive(appendLog).catch((e) => appendLog(`Resume error: ${e.message}`));

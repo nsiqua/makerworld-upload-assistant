@@ -225,7 +225,7 @@ class TestBuildAndHeader(unittest.TestCase):
         bundle_b = build.build_bundle(REPO_ROOT)
         self.assertEqual(bundle_a, bundle_b)
         self.assertTrue(bundle_a.startswith("// ==UserScript==\n"))
-        self.assertIn("@version      4.1.0", bundle_a)
+        self.assertIn("@version      4.1.1", bundle_a)
         for directive in (
             "@name         MakerWorld Model Upload Assistant",
             "@namespace    mw-pet-urn-tag-studio",
@@ -265,6 +265,8 @@ class TestBuildAndHeader(unittest.TestCase):
             '"dcs_mua_v4_pipeline"',
             '"dcs_mua_v4_panel_pos"',
             '"dcs_mua_v4_final_action"',
+            '"dcs_mua_v4_auto_drain"',
+            "STUDIO_POLL_MS",
         ):
             self.assertIn(token, text)
 
@@ -730,6 +732,38 @@ class TestBridgeScannerAndPipeline(unittest.TestCase):
         ):
             self.assertIn(token, code, f"Missing pipeline token: {token}")
 
+    def test_v4_1_1_persistent_auto_drain_watch(self) -> None:
+        pipe = (SRC_DIR / "09_pipeline.js").read_text(encoding="utf-8")
+        panel = (SRC_DIR / "11_ui_panel.js").read_text(encoding="utf-8")
+        main = (SRC_DIR / "12_main.js").read_text(encoding="utf-8")
+        for token in (
+            "function isAutoDrainArmed",
+            "function setAutoDrainArmed",
+            "function toggleAutoDrain",
+            "STORE_KEYS.autoDrain",
+            "setAutoDrainArmed(false)",
+            "isAutoDrainArmed()",
+            r"/\/upload\/new\/?$/i",
+            "watching Studio",
+        ):
+            self.assertIn(token, pipe, f"Missing pipeline token: {token!r}")
+        for token in (
+            "function updateAutoDrainButton",
+            "Auto-Drain: ON",
+            "uiState.autoDrainBtn",
+            "toggleAutoDrain",
+        ):
+            self.assertIn(token, panel, f"Missing panel token: {token!r}")
+        for token in (
+            "async function pollStudioWatch",
+            "STUDIO_POLL_MS",
+            "isAutoDrainArmed()",
+            "refreshStudioPane(false)",
+            "startStudioItem",
+            "updateAutoDrainButton()",
+        ):
+            self.assertIn(token, main, f"Missing main token: {token!r}")
+
     def test_bridge_scanner_pipeline_limits_and_safety(self) -> None:
         for fname in ("07_studio_bridge.js", "08_folder_scanner.js", "09_pipeline.js"):
             code = (SRC_DIR / fname).read_text(encoding="utf-8")
@@ -781,7 +815,7 @@ class TestUiPanelAndBundle(unittest.TestCase):
         bridge = (SRC_DIR / "07_studio_bridge.js").read_text(encoding="utf-8")
         self.assertIn("function resetStudioMwStatus", bridge)
         self.assertIn("/reset", bridge)
-        self.assertIn('MUA_CLIENT_VERSION = "4.1.0"', bridge)
+        self.assertIn('MUA_CLIENT_VERSION = "4.1.1"', bridge)
 
         sync_path = SRC_DIR / "09_mw_sync.js"
         self.assertTrue(sync_path.is_file(), "src/09_mw_sync.js missing")
@@ -816,7 +850,7 @@ class TestUiPanelAndBundle(unittest.TestCase):
 
         panel = (SRC_DIR / "11_ui_panel.js").read_text(encoding="utf-8")
         for token in (
-            "MUA v4.1.0",
+            "MUA v4.1.1",
             "Sync MW",
             "Re-queue",
             "syncStudioDraftsWithMakerWorld",
