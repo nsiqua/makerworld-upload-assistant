@@ -6,6 +6,7 @@ import argparse
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -38,9 +39,16 @@ def build_bundle(root: Path = REPO_ROOT) -> str:
 
 def _write_atomic(target: Path, content: str) -> None:
     """Write content atomically via a temporary sibling file and os.replace."""
-    tmp_path = target.with_name(f".{target.name}.tmp")
-    tmp_path.write_text(content, encoding="utf-8", newline="\n")
-    os.replace(tmp_path, target)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -69,8 +77,8 @@ def main(argv: list[str] | None = None) -> int:
         if not target.is_file():
             print(f"Missing bundle: {target}", file=sys.stderr)
             return 1
-        existing = target.read_text(encoding="utf-8")
-        if existing != compiled:
+        existing = target.read_bytes()
+        if existing != compiled.encode("utf-8"):
             print(f"Out of date: {target} does not match src/", file=sys.stderr)
             return 1
         print(f"OK: {target} matches compiled src/")

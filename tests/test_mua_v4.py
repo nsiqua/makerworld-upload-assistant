@@ -150,6 +150,71 @@ def _check_bracket_balance(code: str) -> tuple[bool, str]:
     return True, "ok"
 
 
+def _measure_js_functions(code: str) -> list[tuple[str, int]]:
+    """Return (name, line_count) for every top-level/named function declaration."""
+    stripped = _strip_js_comments_and_strings(code)
+    results: list[tuple[str, int]] = []
+    fn_re = re.compile(r"\b(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(")
+    for match in fn_re.finditer(stripped):
+        name = match.group(1)
+        start_line = stripped.count("\n", 0, match.start()) + 1
+        paren_idx = stripped.find("(", match.start())
+        if paren_idx == -1:
+            continue
+        pdepth = 0
+        brace_idx = -1
+        for idx in range(paren_idx, len(stripped)):
+            ch = stripped[idx]
+            if ch == "(":
+                pdepth += 1
+            elif ch == ")":
+                pdepth -= 1
+                if pdepth == 0:
+                    brace_idx = stripped.find("{", idx + 1)
+                    break
+        if brace_idx == -1:
+            continue
+        bdepth = 0
+        end_idx = -1
+        for idx in range(brace_idx, len(stripped)):
+            ch = stripped[idx]
+            if ch == "{":
+                bdepth += 1
+            elif ch == "}":
+                bdepth -= 1
+                if bdepth == 0:
+                    end_idx = idx
+                    break
+        if end_idx == -1:
+            continue
+        end_line = stripped.count("\n", 0, end_idx) + 1
+        results.append((name, end_line - start_line + 1))
+    return results
+
+
+def _extract_js_regex_literal(code: str, const_name: str) -> str:
+    """Extract the pattern body of `const <name> = /.../;` from JS source."""
+    match = re.search(rf"\bconst\s+{re.escape(const_name)}\s*=\s*/", code)
+    if not match:
+        raise AssertionError(f"Regex constant {const_name} not found")
+    i = match.end()
+    start = i
+    in_class = False
+    while i < len(code):
+        ch = code[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch == "]":
+            in_class = False
+        elif ch == "/" and not in_class:
+            return code[start:i]
+        i += 1
+    raise AssertionError(f"Unterminated regex constant {const_name}")
+
+
 class TestBuildAndHeader(unittest.TestCase):
     """Contract tests for build.py and src/00_header.js."""
 
@@ -285,6 +350,13 @@ class TestCoreModules(unittest.TestCase):
             "/api/v1/search-service/suggest"))
         self.assertNotIn("boost me", text.lower())
         self.assertNotIn("DEFAULT_BOOST_TEXT", text)
+        self.assertNotIn("innerHTML", text)
+
+    def test_storage_hardening_guards(self) -> None:
+        text = (SRC_DIR / "02_storage.js").read_text(encoding="utf-8")
+        self.assertIn('saved.filter((x) => x && typeof x === "object" && x.id)', text)
+        self.assertIn("Array.isArray(raw)", text)
+        self.assertIn("Math.min(MAX_V3_TAGS, Math.max(1,", text)
 
     def test_markdown_html_elements_escaping_and_no_boost_me(self) -> None:
         text = (SRC_DIR / "04_markdown_html.js").read_text(encoding="utf-8")
@@ -384,6 +456,162 @@ class TestStaticSafety(unittest.TestCase):
         self.assertNotRegex(stripped_bundle, r"\beval\s*\(")
         self.assertNotRegex(stripped_bundle, r"\bnew\s+Function\b")
         self.assertNotRegex(stripped_bundle, r"\binstanceof\b")
+
+
+class TestV3DomAndSteps(unittest.TestCase):
+    """Contract tests for src/05_v3_dom.js and src/06_v3_steps.js."""
+
+    def test_v3_dom_exports_and_no_sleep_redeclaration(self) -> None:
+        text = (SRC_DIR / "05_v3_dom.js").read_text(encoding="utf-8")
+        for fn in (
+            "isVisible",
+            "waitUntil",
+            "getRouteStage",
+            "extractDraftIdFromUrl",
+            "setNativeInputValue",
+            "injectFilesToInput",
+            "findButtonByText",
+            "findStep1FileInput",
+            "findStep2FileInputs",
+            "findDrawerElement",
+            "findDrawerFileInput",
+            "findScopedCKEditor",
+            "confirmCoverCropModal",
+            "selectMuiCategory",
+            "injectV3Tags",
+            "applyV3BomFilaments",
+            "toggleMuiSwitchByLabel",
+            "selectRadioByLabel",
+        ):
+            self.assertRegex(text, rf"\b(async\s+)?function\s+{fn}\b")
+        self.assertNotRegex(text, r"\bfunction\s+sleep\b")
+
+    def test_v3_steps_exports(self) -> None:
+        text = (SRC_DIR / "06_v3_steps.js").read_text(encoding="utf-8")
+        for fn in (
+            "runStep1Files",
+            "runStep2Info",
+            "runStep3Profiles",
+            "runStep4Publish",
+        ):
+            self.assertRegex(text, rf"\basync\s+function\s+{fn}\b")
+
+    def test_route_stage_and_draft_id_regexes(self) -> None:
+        text = (SRC_DIR / "05_v3_dom.js").read_text(encoding="utf-8")
+        step1_re = re.compile(_extract_js_regex_literal(text, "ROUTE_STEP1_RE"))
+        step2_re = re.compile(_extract_js_regex_literal(text, "ROUTE_STEP2_RE"))
+        step3_re = re.compile(_extract_js_regex_literal(text, "ROUTE_STEP3_RE"))
+        step4_re = re.compile(_extract_js_regex_literal(text, "ROUTE_STEP4_RE"))
+        manage_re = re.compile(_extract_js_regex_literal(text, "ROUTE_MANAGE_RE"))
+        draft_re = re.compile(_extract_js_regex_literal(text, "ROUTE_DRAFT_ID_RE"))
+
+        def stage_of(path: str) -> str:
+            if step1_re.search(path):
+                return "step1_files"
+            if step2_re.search(path):
+                return "step2_info"
+            if step3_re.search(path):
+                return "step3_profiles"
+            if step4_re.search(path):
+                return "step4_publish"
+            if manage_re.search(path):
+                return "publish_manage"
+            return "other"
+
+        def draft_of(url: str) -> str:
+            m = draft_re.search(url)
+            if not m or m.group(1) == "new":
+                return ""
+            return m.group(1)
+
+        self.assertEqual(stage_of("/en/my/creator-center/upload/new"), "step1_files")
+        self.assertEqual(stage_of("/en/my/creator-center/upload/11382541/files"), "step1_files")
+        self.assertEqual(stage_of("/en/my/creator-center/upload/11382541/info"), "step2_info")
+        self.assertEqual(stage_of("/de/my/creator-center/upload/999/info"), "step2_info")
+        self.assertEqual(
+            stage_of("/en/my/creator-center/upload/11382541/profiles"), "step3_profiles"
+        )
+        self.assertEqual(
+            stage_of("/en/my/creator-center/upload/11382541/publish"), "step4_publish"
+        )
+        self.assertEqual(stage_of("/en/my/creator-center/publish-manage"), "publish_manage")
+        self.assertEqual(stage_of("/en/models/12345"), "other")
+
+        self.assertEqual(
+            draft_of("https://makerworld.com/en/my/creator-center/upload/11382541/info"),
+            "11382541",
+        )
+        self.assertEqual(
+            draft_of("https://makerworld.com/de/my/creator-center/upload/999/publish"),
+            "999",
+        )
+        self.assertEqual(
+            draft_of("https://makerworld.com/en/my/creator-center/upload/new"),
+            "",
+        )
+
+    def test_v3_contract_tokens_and_no_legacy_selectors(self) -> None:
+        dom_text = (SRC_DIR / "05_v3_dom.js").read_text(encoding="utf-8")
+        steps_text = (SRC_DIR / "06_v3_steps.js").read_text(encoding="utf-8")
+        combined = dom_text + "\n" + steps_text
+        for legacy in (".js-scroll-", "findFormik", "innerHTML"):
+            self.assertNotIn(legacy, dom_text, f"Unexpected {legacy} in 05_v3_dom.js")
+            self.assertNotIn(legacy, steps_text, f"Unexpected {legacy} in 06_v3_steps.js")
+        for token in (
+            "Sliced successfully",
+            "Web/App cover: 4:3",
+            "App prefers 3:4 cover",
+            "Real photos",
+            "semi-cascader",
+            "Filament with spool",
+            "Agree & Join",
+            "Exclusive model",
+            "14-Day Exclusive First Release",
+            "Link a community post",
+            "Publish now",
+            "Schedule publish",
+            "Saved successfully",
+        ):
+            self.assertIn(token, combined, f"Missing contract token: {token}")
+
+    def test_v3_function_and_line_length_limits(self) -> None:
+        for fname in ("05_v3_dom.js", "06_v3_steps.js"):
+            code = (SRC_DIR / fname).read_text(encoding="utf-8")
+            for lineno, line in enumerate(code.splitlines(), start=1):
+                self.assertLessEqual(
+                    len(line), 100, f"{fname}:{lineno} exceeds 100 chars ({len(line)})"
+                )
+            funcs = _measure_js_functions(code)
+            self.assertTrue(funcs, f"No functions parsed in {fname}")
+            for fn_name, count in funcs:
+                self.assertLess(
+                    count, 50, f"{fname}:{fn_name} is {count} lines (must be < 50)"
+                )
+
+    def test_v3_runtime_route_helpers_if_node_available(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        dom_js = (SRC_DIR / "05_v3_dom.js").read_text(encoding="utf-8")
+        draft_url = "https://makerworld.com/en/my/creator-center/upload/11382541/info"
+        new_url = "https://makerworld.com/en/my/creator-center/upload/new"
+        script = (
+            "const window = { location: { pathname: '', href: '' } };\n"
+            "const document = { body: null };\n"
+            f"{dom_js}\n"
+            "console.log(JSON.stringify({"
+            "a: getRouteStage('/en/my/creator-center/upload/new'),"
+            "b: getRouteStage('/de/my/creator-center/upload/999/info'),"
+            f"c: extractDraftIdFromUrl('{draft_url}'),"
+            f"d: extractDraftIdFromUrl('{new_url}')"
+            "}));\n"
+        )
+        proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["a"], "step1_files")
+        self.assertEqual(data["b"], "step2_info")
+        self.assertEqual(data["c"], "11382541")
+        self.assertEqual(data["d"], "")
 
 
 if __name__ == "__main__":

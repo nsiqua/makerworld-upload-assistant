@@ -3,10 +3,21 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  function decodeEntity(entity) {
+    const map = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'" };
+    const lower = entity.toLowerCase();
+    if (lower in map) return map[lower];
+    const isHex = lower.startsWith("&#x");
+    const cp = parseInt(entity.slice(isHex ? 3 : 2, -1), isHex ? 16 : 10);
+    return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : entity;
+  }
+
   function cleanText(s) {
-    const ta = document.createElement("textarea");
-    ta.innerHTML = String(s).replace(/<\/?em>/gi, "");
-    return ta.value.trim();
+    return String(s || "")
+      .replace(/<\/?em>/gi, "")
+      .replace(/<[^>]*>/g, "")
+      .replace(/&(?:amp|lt|gt|quot|#39|#\d+|#x[0-9a-f]+);/gi, decodeEntity)
+      .trim();
   }
 
   function hashString(s) {

@@ -37,7 +37,9 @@
 
   function loadBrief() {
     const saved = lsGet(STATE_KEY, {});
-    return { ...DEFAULT_BRIEF, ...(saved && typeof saved === "object" ? saved : {}) };
+    const merged = { ...DEFAULT_BRIEF, ...(saved && typeof saved === "object" ? saved : {}) };
+    merged.tagTarget = Math.min(MAX_V3_TAGS, Math.max(1, Number(merged.tagTarget) || MAX_V3_TAGS));
+    return merged;
   }
 
   function saveBrief(brief) {
@@ -45,7 +47,8 @@
   }
 
   function mergeDefaultCatalog(saved) {
-    const byId = new Map(saved.map((x) => [x.id, x]));
+    const valid = saved.filter((x) => x && typeof x === "object" && x.id);
+    const byId = new Map(valid.map((x) => [x.id, x]));
     let changed = false;
     for (const def of DEFAULT_CATALOG) {
       if (!byId.has(def.id)) {
@@ -97,7 +100,7 @@
 
   function loadCache() {
     const raw = lsGet(CACHE_KEY, {});
-    if (!raw || typeof raw !== "object") return {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
     const now = Date.now();
     for (const k of Object.keys(raw)) {
       if (!raw[k] || now - raw[k].ts > CACHE_TTL_MS) delete raw[k];
