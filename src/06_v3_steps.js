@@ -43,6 +43,12 @@
   async function runStep1Files(payload, ctx = {}) {
     guardAbort(ctx);
     const files = payload && payload.files ? payload.files : {};
+    if (bodyContainsText(/Sliced successfully/i) &&
+      findButtonByText(/^\s*next\s*$/i, document, { enabledOnly: true })) {
+      logStep(ctx, "Step 1/4: Already sliced; advancing to Model Information...");
+      await clickNextAndWaitStage("step2_info", ctx, 45000);
+      return buildStepResult(ctx);
+    }
     if (!files.file3mf) throw new Error("Step 1 missing .3mf file");
     await reportStatus(ctx, { status: "UPLOADING" });
     logStep(ctx, "Step 1/4: Injecting .3mf file...");
@@ -116,29 +122,35 @@
     }
   }
 
+  async function resolveTagObject(tagObj, ctx) {
+    const plan = buildDoorbellTagPlan(tagObj);
+    try {
+      const verified = await verifyTags(plan, (done, total) => {
+        logStep(ctx, `Verifying tags (${done}/${total})...`);
+      });
+      if (verified && Array.isArray(verified.recommended)) {
+        return verified.recommended.slice(0, MAX_V3_TAGS);
+      }
+    } catch {}
+    return (plan.fallback || []).slice(0, MAX_V3_TAGS);
+  }
+
   async function resolveV3TagList(payload, ctx) {
     const raw = payload && payload.tags;
     if (Array.isArray(raw)) return raw.slice(0, MAX_V3_TAGS);
     if (!raw || typeof raw !== "object") return [];
     if (raw.tier_doorbell || raw.tier_theme || raw.tier_design) {
-      const plan = buildDoorbellTagPlan(raw);
-      try {
-        const verified = await verifyTags(plan, (done, total) => {
-          logStep(ctx, `Verifying tags (${done}/${total})...`);
-        });
-        if (verified && Array.isArray(verified.recommended)) {
-          return verified.recommended.slice(0, MAX_V3_TAGS);
-        }
-      } catch {}
-      return (plan.fallback || []).slice(0, MAX_V3_TAGS);
+      return resolveTagObject(raw, ctx);
     }
-    const merged = [
-      ...(raw.tierPrimary || []),
-      ...(raw.tierSecondary || []),
-      ...(raw.tierTertiary || []),
-      ...(raw.fallback || [])
-    ];
-    return dedupeStrings(merged).slice(0, MAX_V3_TAGS);
+    if (raw.tierPrimary || raw.tierSecondary || raw.tierTertiary) {
+      return resolveTagObject({
+        tier_doorbell: raw.tierPrimary || [],
+        tier_theme: raw.tierSecondary || [],
+        tier_design: raw.tierTertiary || [],
+        fallback_top_10: raw.fallback || []
+      }, ctx);
+    }
+    return dedupeStrings(raw.fallback || raw.fallback_top_10 || []).slice(0, MAX_V3_TAGS);
   }
 
   async function runStep2Info(payload, ctx = {}) {
@@ -181,8 +193,13 @@
   async function fillProfileDrawerImages(drawer, files, ctx) {
     const removeBtn = findButtonByText(/^\s*remove\s*$/i, drawer);
     if (removeBtn) {
+      const beforeRem = drawer.querySelectorAll("img").length;
       logStep(ctx, "Step 3/4: Removing default drawer Cover image...");
       removeBtn.click();
+      await waitUntil(
+        () => drawer.querySelectorAll("img").length < beforeRem,
+        { timeoutMs: 5000, intervalMs: 200, optional: true, isAborted: ctx.isAborted }
+      );
       await sleep(250);
     }
     const others = Array.isArray(files.realOthers) ? files.realOthers.filter(Boolean) : [];
@@ -190,18 +207,24 @@
     const drawerInput = findDrawerFileInput(drawer);
     if (!drawerInput) throw new Error("Drawer profile images file input not found");
     if (files.realMain) {
-      const before = drawer.querySelectorAll("img").length;
+      const beforeMain = drawer.querySelectorAll("img").length;
       logStep(ctx, "Step 3/4: Uploading main profile image...");
       injectFilesToInput(drawerInput, [files.realMain]);
       await waitUntil(
-        () => drawer.querySelectorAll("img").length > before,
+        () => drawer.querySelectorAll("img").length > beforeMain,
         { timeoutMs: 25000, intervalMs: 300, optional: true, isAborted: ctx.isAborted }
       );
       await sleep(300);
     }
     if (others.length) {
+      const beforeOthers = drawer.querySelectorAll("img").length;
       logStep(ctx, `Step 3/4: Uploading ${others.length} extra profile image(s)...`);
       injectFilesToInput(drawerInput, others);
+      await sleep(500);
+      await waitUntil(
+        () => drawer.querySelectorAll("img").length >= beforeOthers + others.length,
+        { timeoutMs: 45000, intervalMs: 350, optional: true, isAborted: ctx.isAborted }
+      );
     }
     await waitUntil(
       () => findButtonByText(/^\s*save\s*$/i, drawer, { enabledOnly: true }),
@@ -269,8 +292,8 @@
       );
     }
     const radioRe = mode === "14d_exclusive"
-      ? /14-Day Exclusive First Release/i
-      : /Exclusive model/i;
+      ? /^14-Day Exclusive First Release/i
+      : /^Exclusive model\b/i;
     selectRadioByLabel(radioRe, document);
     await sleep(200);
   }
@@ -285,14 +308,16 @@
       if (area) setNativeInputValue(area, String(pub.communityPost).slice(0, MAX_POST_LEN));
     }
     if (pub.publishTime === "schedule" && pub.scheduledAt) {
-      selectRadioByLabel(/Schedule publish/i, document);
+      selectRadioByLabel(/^Schedule publish/i, document);
       const dtInput = await waitUntil(
-        () => findControlNearLabel(/Schedule publish/i, "input", document, 6),
+        () => findControlNearLabel(
+          /Schedule publish/i, 'input[type="datetime-local"]', document, 6
+        ) || document.querySelector('input[type="datetime-local"]'),
         { timeoutMs: 4000, intervalMs: 200, optional: true, isAborted: ctx.isAborted }
       );
       if (dtInput) setNativeInputValue(dtInput, pub.scheduledAt);
     } else {
-      selectRadioByLabel(/Publish now/i, document);
+      selectRadioByLabel(/^Publish now/i, document);
     }
   }
 
@@ -329,10 +354,10 @@
     const pub = payload && payload.publishSettings ? payload.publishSettings : {};
     const finalAction = ctx.finalAction === "publish" ? "publish" : "draft";
     if (pub.uploadSource) {
-      selectRadioByLabel(new RegExp(escapeRegExp(pub.uploadSource), "i"), document);
+      selectRadioByLabel(new RegExp(`^${escapeRegExp(pub.uploadSource)}\\b`, "i"), document);
     }
     if (pub.visibility) {
-      selectRadioByLabel(new RegExp(escapeRegExp(pub.visibility), "i"), document);
+      selectRadioByLabel(new RegExp(`^${escapeRegExp(pub.visibility)}\\b`, "i"), document);
     }
     await applyExclusiveProgram(pub, ctx);
     await applyCommunityAndSchedule(pub, ctx);

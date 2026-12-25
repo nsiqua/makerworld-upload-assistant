@@ -148,19 +148,52 @@
     return null;
   }
 
+  function findFileInputForSlot(labelRe, wantMultiple, usedSet) {
+    const anchor = findSmallestMatchingElement(labelRe, document);
+    if (!anchor) return null;
+    let node = anchor;
+    for (let depth = 0; depth < 4 && node && node !== document.body; depth++) {
+      const inputs = node.querySelectorAll('input[type="file"]');
+      for (const inp of inputs) {
+        if (isOwnUi(inp) || inp.classList.contains("ck-hidden")) continue;
+        if (usedSet.has(inp) || Boolean(inp.multiple) !== Boolean(wantMultiple)) continue;
+        usedSet.add(inp);
+        return inp;
+      }
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  function assignRemainingFileInputs(slots, usedSet) {
+    const all = [...document.querySelectorAll('input[type="file"]')].filter(
+      (inp) => !isOwnUi(inp) && !inp.classList.contains("ck-hidden") && !usedSet.has(inp)
+    );
+    const singles = all.filter((inp) => !inp.multiple);
+    const multis = all.filter((inp) => Boolean(inp.multiple));
+    if (!slots.cover4x3 && singles.length) slots.cover4x3 = singles.shift();
+    if (!slots.cover3x4 && singles.length) slots.cover3x4 = singles.shift();
+    if (!slots.video && singles.length) slots.video = singles.shift();
+    if (!slots.realPhotos && multis.length) slots.realPhotos = multis.shift();
+    if (!slots.modelImages && multis.length) slots.modelImages = multis.shift();
+    return slots;
+  }
+
   function findStep2FileInputs() {
-    return {
-      cover4x3: findControlNearLabel(/Web\/App cover:\s*4:3/i, 'input[type="file"]', document, 6),
-      cover3x4: findControlNearLabel(/App prefers 3:4 cover/i, 'input[type="file"]', document, 6),
-      video: findControlNearLabel(/Model video/i, 'input[type="file"]', document, 6),
-      realPhotos: findControlNearLabel(/Real photos/i, 'input[type="file"]', document, 6),
-      modelImages: findControlNearLabel(/Model images/i, 'input[type="file"]', document, 6)
+    const used = new Set();
+    const slots = {
+      cover4x3: findFileInputForSlot(/Web\/App cover:\s*4:3/i, false, used),
+      cover3x4: findFileInputForSlot(/App prefers 3:4 cover/i, false, used),
+      video: findFileInputForSlot(/Model video/i, false, used),
+      realPhotos: findFileInputForSlot(/Real photos/i, true, used),
+      modelImages: findFileInputForSlot(/Model images/i, true, used)
     };
+    return assignRemainingFileInputs(slots, used);
   }
 
   function findDrawerElement() {
     const candidates = document.querySelectorAll(
-      '[role="dialog"], .MuiDrawer-paper, .semi-sidesheet, aside'
+      '[role="dialog"], .MuiDrawer-paper, [class*="drawer" i], .semi-sidesheet, aside'
     );
     for (const el of candidates) {
       if (!isVisible(el)) continue;
@@ -241,6 +274,7 @@
 
   async function selectMuiCategory(category, isAborted = null) {
     const cat = category && typeof category === "object" ? category : { name: String(category) };
+    const parent = String(cat.parent || "").trim();
     const name = String(cat.name || "").trim();
     const keyword = String(cat.searchKeyword || name || "").trim();
     if (!keyword) throw new Error("Missing category name");
@@ -251,10 +285,15 @@
     input.click();
     input.focus();
     setNativeInputValue(input, keyword);
+    const bothRe = parent && name
+      ? new RegExp(`${escapeRegExp(parent)}[\\s\\S]*${escapeRegExp(name)}`, "i")
+      : null;
     const exactRe = new RegExp(`^\\s*${escapeRegExp(name)}\\s*$`, "i");
     const looseRe = new RegExp(escapeRegExp(name), "i");
     const opt = await waitUntil(
-      () => findMatchingListboxOption(exactRe) || findMatchingListboxOption(looseRe),
+      () => (bothRe && findMatchingListboxOption(bothRe))
+        || findMatchingListboxOption(exactRe)
+        || findMatchingListboxOption(looseRe),
       { timeoutMs: 6000, intervalMs: 200, label: `Category option not found: ${name}`, isAborted }
     );
     opt.click();
@@ -343,6 +382,12 @@
     return null;
   }
 
+  function isElementChecked(target) {
+    if (!target) return false;
+    if (target.checked || target.getAttribute("aria-checked") === "true") return true;
+    return Boolean(target.querySelector && target.querySelector("input:checked"));
+  }
+
   async function selectCascaderSku(item, isAborted) {
     const searchInput = await waitUntil(
       () => findCascaderSearchInput(),
@@ -356,8 +401,10 @@
       { timeoutMs: 6000, intervalMs: 200, optional: true, isAborted }
     );
     if (!target) return false;
-    target.click();
-    await sleep(250);
+    if (!isElementChecked(target)) {
+      target.click();
+      await sleep(250);
+    }
     return true;
   }
 
@@ -431,9 +478,11 @@
     );
     for (const el of wrappers) {
       if (!isVisible(el)) continue;
+      const isRoleRadio = el.getAttribute("role") === "radio";
+      const input = el.querySelector('input[type="radio"]');
+      if (!isRoleRadio && !input) continue;
       const txt = (el.innerText || el.textContent || "").trim();
       if (!txt || !labelRe.test(txt)) continue;
-      const input = el.querySelector('input[type="radio"]');
       if (input) {
         if (!input.checked) input.click();
       } else {
