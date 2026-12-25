@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MakerWorld Model Upload Assistant
 // @namespace    mw-pet-urn-tag-studio
-// @version      4.0.2
+// @version      4.0.3
 // @description  Creator Center v3 uploader for Studio Doorbell Covers and Pet Memorial Urns.
 // @match        https://makerworld.com/*
 // @grant        GM_xmlhttpRequest
@@ -1925,7 +1925,8 @@ const STORE_KEYS = {
     const out = [];
     for (const lbl of document.querySelectorAll(".semi-cascader-option-label")) {
       if (!isVisible(lbl)) continue;
-      const row = lbl.closest(".semi-cascader-option") || lbl.parentElement || lbl;
+      const row = lbl.closest('[role="menuitem"], .semi-cascader-option')
+        || lbl.parentElement || lbl;
       const txt = (row.innerText || row.textContent || "").trim();
       if (!codeRe.test(txt) || BOM_MULTIPACK_RE.test(txt)) continue;
       out.push({ row, lbl, txt });
@@ -1947,7 +1948,9 @@ const STORE_KEYS = {
   function isElementChecked(target) {
     if (!target) return false;
     if (target.checked || target.getAttribute("aria-checked") === "true") return true;
-    return Boolean(target.querySelector && target.querySelector("input:checked"));
+    return Boolean(
+      target.querySelector && target.querySelector('input:checked, [aria-checked="true"]')
+    );
   }
 
   async function selectCascaderSku(item, isAborted) {
@@ -1965,9 +1968,14 @@ const STORE_KEYS = {
     if (!match) return "";
     await sleep(150);
     match = findMatchingCascaderOption(item) || match;
+    if (match.row.scrollIntoView) match.row.scrollIntoView({ block: "nearest" });
     if (!isElementChecked(match.row)) {
       match.clickEl.click();
-      await sleep(250);
+      await sleep(200);
+      if (!isElementChecked(match.row)) {
+        match.row.click();
+        await sleep(200);
+      }
     }
     return match.variant;
   }
@@ -1982,9 +1990,30 @@ const STORE_KEYS = {
     });
   }
 
+  async function ensureGeneralBomEnabled(logFn, isAborted) {
+    if (findButtonByText(/add more filaments/i, document)) return true;
+    const sw = await waitUntil(
+      () => findSwitchInputNearLabel(/General bill of materials/i, document),
+      { timeoutMs: 8000, intervalMs: 200, optional: true, isAborted }
+    );
+    if (!sw) return false;
+    if (!isElementChecked(sw)) {
+      if (logFn) logFn("Step 3/4: Enabling General bill of materials...");
+      if (sw.scrollIntoView) sw.scrollIntoView({ block: "center" });
+      sw.click();
+      await sleep(300);
+    }
+    const ready = await waitUntil(
+      () => findButtonByText(/add more filaments/i, document),
+      { timeoutMs: 8000, intervalMs: 200, optional: true, isAborted }
+    );
+    return Boolean(ready);
+  }
+
   async function applyV3BomFilaments(bomList, logFn, isAborted = null) {
     const unique = dedupeBomItems(bomList);
     if (!unique.length) return 0;
+    await ensureGeneralBomEnabled(logFn, isAborted);
     const openBtn = await waitUntil(
       () => findButtonByText(/add more filaments/i, document),
       { timeoutMs: 10000, optional: true, isAborted }
@@ -1993,7 +2022,16 @@ const STORE_KEYS = {
       if (logFn) logFn("BOM button 'Add more filaments' not found; skipping.");
       return 0;
     }
+    if (openBtn.scrollIntoView) openBtn.scrollIntoView({ block: "center" });
     openBtn.click();
+    const cascader = await waitUntil(
+      () => document.querySelector(".semi-cascader"),
+      { timeoutMs: 5000, intervalMs: 200, optional: true, isAborted }
+    );
+    if (cascader && !findCascaderSearchInput()) {
+      cascader.click();
+      await sleep(200);
+    }
     let matched = 0;
     for (const item of unique) {
       if (isAborted && isAborted()) throw new Error("Aborted");
@@ -2009,7 +2047,8 @@ const STORE_KEYS = {
     if (confirmBtn) {
       confirmBtn.click();
       await waitUntil(
-        () => !findCascaderSearchInput(),
+        () => !findCascaderSearchInput() ||
+          document.querySelectorAll(".bom-quantity-input").length >= matched,
         { timeoutMs: 5000, intervalMs: 200, optional: true, isAborted }
       );
     }
@@ -2484,7 +2523,7 @@ const STORE_KEYS = {
 
   // --- Studio Publish Bridge Client (http://127.0.0.1:8010/api/mw/*) ---
   const MW_URL_PREFIX = "https://makerworld.com/";
-  const MUA_CLIENT_VERSION = "4.0.2";
+  const MUA_CLIENT_VERSION = "4.0.3";
 
   function buildStudioUrl(path) {
     const raw = String(path || "");
@@ -3844,7 +3883,7 @@ const STORE_KEYS = {
     const head = makeEl("div", "mua-head");
     const left = makeEl("div", "mua-row");
     const stepPill = makeEl("span", "mua-step", "Idle");
-    left.append(makeEl("span", "mua-head-title", "MUA v4.0.2"), stepPill);
+    left.append(makeEl("span", "mua-head-title", "MUA v4.0.3"), stepPill);
     const collapseBtn = makeBtn("-", "", () => {
       const hidden = body.classList.toggle("mua-hidden");
       tabBar.classList.toggle("mua-hidden", hidden);

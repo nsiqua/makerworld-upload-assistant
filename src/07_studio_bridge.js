@@ -1,6 +1,6 @@
   // --- Studio Publish Bridge Client (http://127.0.0.1:8010/api/mw/*) ---
   const MW_URL_PREFIX = "https://makerworld.com/";
-  const MUA_CLIENT_VERSION = "4.0.2";
+  const MUA_CLIENT_VERSION = "4.0.3";
 
   function buildStudioUrl(path) {
     const raw = String(path || "");

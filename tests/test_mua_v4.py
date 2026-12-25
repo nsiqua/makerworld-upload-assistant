@@ -225,7 +225,7 @@ class TestBuildAndHeader(unittest.TestCase):
         bundle_b = build.build_bundle(REPO_ROOT)
         self.assertEqual(bundle_a, bundle_b)
         self.assertTrue(bundle_a.startswith("// ==UserScript==\n"))
-        self.assertIn("@version      4.0.2", bundle_a)
+        self.assertIn("@version      4.0.3", bundle_a)
         for directive in (
             "@name         MakerWorld Model Upload Assistant",
             "@namespace    mw-pet-urn-tag-studio",
@@ -544,6 +544,19 @@ class TestV3DomAndSteps(unittest.TestCase):
         self.assertIn("setCKEditorHtml(drawer", steps_text)
         self.assertIn("selectExclusiveProgramCard", steps_text)
         self.assertIn("Share the story of this model", steps_text)
+
+    def test_v4_0_3_general_bom_toggle_and_cascader(self) -> None:
+        dom_text = (SRC_DIR / "05_v3_dom.js").read_text(encoding="utf-8")
+        self.assertIn("function ensureGeneralBomEnabled", dom_text)
+        self.assertIn("General bill of materials", dom_text)
+        self.assertIn("findSwitchInputNearLabel(/General bill of materials/i", dom_text)
+        self.assertIn("await ensureGeneralBomEnabled(logFn, isAborted)", dom_text)
+        self.assertIn('[role="menuitem"], .semi-cascader-option', dom_text)
+        self.assertIn('input:checked, [aria-checked="true"]', dom_text)
+        self.assertIn("scrollIntoView", dom_text)
+        self.assertIn("match.row.click()", dom_text)
+        self.assertIn(".semi-cascader", dom_text)
+        self.assertIn(".bom-quantity-input", dom_text)
 
     def test_route_stage_and_draft_id_regexes(self) -> None:
         text = (SRC_DIR / "05_v3_dom.js").read_text(encoding="utf-8")
