@@ -1,34 +1,51 @@
 // ==UserScript==
 // @name         MakerWorld Model Upload Assistant
 // @namespace    mw-pet-urn-tag-studio
-// @version      3.1.0
-// @description  1-Click MakerWorld uploader: 30 pre-wired cat & dog breeds, 4-field Quick-Add with auto-generated keywords/aliases, anti-spam copy rotation, .3mf/Covers/Real Pictures/Video/BOM automation, and Step 3 cover replacement.
+// @version      4.0.0
+// @description  Creator Center v3 uploader for Studio Doorbell Covers and Pet Memorial Urns.
 // @match        https://makerworld.com/*
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @connect      127.0.0.1
+// @connect      localhost
 // ==/UserScript==
 
+const STUDIO_BASE = "http://127.0.0.1:8010";
+const CREATOR_UPLOAD_NEW_URL = "https://makerworld.com/en/my/creator-center/upload/new";
+const MAX_V3_TAGS = 10;
+const MAX_TITLE_LEN = 50;
+const MAX_PROFILE_NAME_LEN = 50;
+const MAX_POST_LEN = 500;
+
+const CACHE_KEY = "mw_urn_tag_cache_v1";
+const STATE_KEY = "mw_upload_assistant_state_v2";
+const CATS_KEY = "mw_upload_assistant_cats_v2";
+const CATALOG_KEY = "mw_upload_assistant_catalog_v3";
+const IDB_NAME = "mw_mua_fs_db_v3";
+const IDB_STORE = "handles";
+const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SUGGEST_URL = "/api/v1/search-service/suggest";
+
+const ROOT_ID = "mw-mua-root";
+const STYLE_ID = "mw-mua-style";
+
+const DEFAULT_CATEGORIES = [{ id: 405, name: "Pets" }];
+
+const DEFAULT_BOM_FILAMENTS = [
+  { code: "11101", label: "Charcoal", spoolRe: /filament\s*with\s*spool/i },
+  { code: "11100", label: "Ivory White", spoolRe: /filament\s*with\s*spool/i },
+  { code: "11102", label: "Ash Gray", spoolRe: /filament\s*with\s*spool/i }
+];
+
+const STORE_KEYS = {
+  pipeline: "dcs_mua_v4_pipeline",
+  panelPos: "dcs_mua_v4_panel_pos",
+  finalAction: "dcs_mua_v4_final_action"
+};
+
 (() => {
-  "use strict";
-
-  const CACHE_KEY = "mw_urn_tag_cache_v1";
-  const STATE_KEY = "mw_upload_assistant_state_v2";
-  const CATS_KEY = "mw_upload_assistant_cats_v2";
-  const CATALOG_KEY = "mw_upload_assistant_catalog_v3";
-  const PIPELINE_KEY = "mw_upload_assistant_pipeline_v3";
-  const IDB_NAME = "mw_mua_fs_db_v3";
-  const IDB_STORE = "handles";
-  const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-  const SUGGEST_URL = "/api/v1/search-service/suggest";
-
-  const DEFAULT_CATEGORIES = [{ id: 405, name: "Pets" }];
-
-  // Step 2 BOM Filaments (PLA Matte - Filament with spool / 1kg)
-  const DEFAULT_BOM_FILAMENTS = [
-    { code: "11101", label: "Charcoal", spoolRe: /filament\s*with\s*spool/i },
-    { code: "11100", label: "Ivory White", spoolRe: /filament\s*with\s*spool/i },
-    { code: "11102", label: "Ash Gray", spoolRe: /filament\s*with\s*spool/i }
-  ];
-
+"use strict";
   // Pre-wired Breed Catalog: 15 Cat Breeds + 15 Dog Breeds (auto-merged on upgrade)
   const DEFAULT_CATALOG = [
     // --- CAT BREEDS (1–15) ---
@@ -507,10 +524,8 @@
     "keepsake art", "memorial art", "custom", "pet", "pets", "sympathy", "tribute", "decor"
   ];
 
-  const JUNK_BONUS_RE = /\b(duck|keychain|coaster|christmas|card|coin|board game|siege|rainbow 6|petg|petty|10xl|32mm|cat 40|ac|guinea pig)\b/i;
-
-  const DEFAULT_BOOST_TEXT =
-    "If this urn helps honor a beloved pet, a free Boost means the world to me. Every Boost directly supports the sculpting and test-printing filament needed to release more breed-specific memorial urns in this series—all kept free for the community.";
+  const JUNK_BONUS_RE =
+    /\b(duck|keychain|coaster|christmas|card|coin|board game|siege|rainbow 6|petg|petty|10xl|32mm|cat 40|ac|guinea pig)\b/i;
 
   const DEFAULT_BRIEF = {
     mode: "urn",
@@ -531,7 +546,6 @@
     standardHours: "5.5",
     includeCustom: true,
     includeStatue: true,
-    includeBoostInDesc: false,
     includeBom: true,
     genName: "",
     genCategoryId: "",
@@ -544,88 +558,19 @@
     genProfileNotes: "",
     genSeeds: "",
     genPostPitch: "",
-    tagTarget: 35,
-    finalAction: "publish"
+    tagTarget: MAX_V3_TAGS,
+    finalAction: "draft"
   };
 
-  // --- Utilities ---
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-  const esc = (s) =>
-    String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-
-  const cleanText = (s) => {
-    const ta = document.createElement("textarea");
-    ta.innerHTML = String(s).replace(/<\/?em>/gi, "");
-    return ta.value.trim();
-  };
-
-  const titleCase = (s) =>
-    String(s || "")
+  function titleCase(s) {
+    return String(s || "")
       .trim()
       .replace(/\s+/g, " ")
       .split(" ")
       .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ""))
       .join(" ");
-
-  const hashString = (s) => {
-    let h = 0;
-    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
-    return h;
-  };
-
-  const formatInlineHtml = (line) => esc(line).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
-
-  function toEditorHtml(rawText) {
-    const lines = String(rawText || "").replace(/\r\n/g, "\n").split("\n");
-    const out = [];
-    let listType = null;
-    const closeList = () => {
-      if (listType) {
-        out.push(`</${listType}>`);
-        listType = null;
-      }
-    };
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line) {
-        closeList();
-        continue;
-      }
-      if (line.startsWith("## ")) {
-        closeList();
-        out.push(`<p><strong>${formatInlineHtml(line.slice(3).trim())}</strong></p>`);
-      } else if (/^[•\-*]\s+/.test(line)) {
-        if (listType !== "ul") {
-          closeList();
-          listType = "ul";
-          out.push("<ul>");
-        }
-        out.push(`<li>${formatInlineHtml(line.replace(/^[•\-*]\s+/, ""))}</li>`);
-      } else if (/^\d+\.\s+/.test(line)) {
-        if (listType !== "ol") {
-          closeList();
-          listType = "ol";
-          out.push("<ol>");
-        }
-        out.push(`<li>${formatInlineHtml(line.replace(/^\d+\.\s+/, ""))}</li>`);
-      } else {
-        closeList();
-        out.push(`<p>${formatInlineHtml(line)}</p>`);
-      }
-    }
-    closeList();
-    return out.join("");
   }
 
-  function setReactInputValue(inputEl, val) {
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-    setter.call(inputEl, val);
-    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
-    inputEl.dispatchEvent(new Event("change", { bubbles: true }));
-  }
-
-  // Auto-generate Keywords, Aliases, and Sculpt Highlights for any new breed
   function autoGenerateBreedFields(breedRaw, speciesKey = "cat") {
     const breed = titleCase(breedRaw || "");
     const lower = breed.toLowerCase();
@@ -634,7 +579,6 @@
     const preset = SPECIES_PRESETS[speciesKey] || SPECIES_PRESETS.other;
     const spWord = preset.word || "pet";
 
-    // Check if it matches a built-in default entry first
     const builtin = DEFAULT_CATALOG.find(
       (x) => x.breed.toLowerCase() === lower || x.id === lower.replace(/[^a-z0-9]+/g, "_")
     );
@@ -648,7 +592,8 @@
 
     const keys = new Set([lower]);
     if (compact !== lower) keys.add(compact);
-    if (words.length >= 2 && words[0].length >= 4 && !/^(domestic|british|american|german|french|english|exotic)$/i.test(words[0])) {
+    const skipPrefix = /^(domestic|british|american|german|french|english|exotic)$/i;
+    if (words.length >= 2 && words[0].length >= 4 && !skipPrefix.test(words[0])) {
       keys.add(words[0]);
     }
 
@@ -656,118 +601,194 @@
     if (compact !== lower) aliases.add(compact);
     if (!lower.endsWith("s")) aliases.add(`${lower}s`);
     if (spWord && !lower.includes(spWord)) aliases.add(`${lower} ${spWord}`);
-    if (speciesKey === "dog") aliases.add("puppy", "canine");
-    if (speciesKey === "cat") aliases.add("kitty", "feline");
+    if (speciesKey === "dog") {
+      aliases.add("puppy");
+      aliases.add("canine");
+    }
+    if (speciesKey === "cat") {
+      aliases.add("kitty");
+      aliases.add("feline");
+    }
 
     const subject = spWord && !lower.includes(spWord) ? `${breed} ${spWord}` : breed;
-    const highlights = `distinctive silhouette, recognizable features, and gentle seated posture of a ${subject}`;
-
     return {
       matchKeys: [...keys].filter(Boolean).join(", "),
       aliases: [...aliases].filter(Boolean).join(", "),
-      sculptHighlights: highlights
+      sculptHighlights:
+        `distinctive silhouette, recognizable features, and gentle seated posture of a ${subject}`
     };
   }
 
-  // --- Persistence (localStorage + IndexedDB for Directory Handle) ---
-  const loadBrief = () => {
-    try {
-      return { ...DEFAULT_BRIEF, ...JSON.parse(localStorage.getItem(STATE_KEY) || "{}") };
-    } catch {
-      return { ...DEFAULT_BRIEF };
-    }
-  };
-  const saveBrief = (b) => {
-    try {
-      localStorage.setItem(STATE_KEY, JSON.stringify(b));
-    } catch {}
-  };
+  function formatParsedUnits(base) {
+    const kgM = base.match(/(\d+(?:\.\d+)?)\s*kg/i);
+    const lbsM = base.match(/(\d+(?:\.\d+)?)\s*lbs?/i);
+    const mlM = base.match(/(\d+(?:\.\d+)?)\s*ml/i);
+    const flozM = base.match(/(\d+(?:\.\d+)?)\s*fl\s*\.?\s*oz/i);
+    let parsedWeight = "";
+    if (kgM && lbsM) parsedWeight = `${kgM[1]} kg (${lbsM[1]} lbs)`;
+    else if (kgM) parsedWeight = `${kgM[1]} kg`;
+    else if (lbsM) parsedWeight = `${lbsM[1]} lbs`;
+    let parsedCapacity = "";
+    if (mlM && flozM) parsedCapacity = `${mlM[1]} ml (${flozM[1]} fl oz)`;
+    else if (mlM) parsedCapacity = `${mlM[1]} ml`;
+    else if (flozM) parsedCapacity = `${flozM[1]} fl oz`;
+    return { parsedWeight, parsedCapacity };
+  }
 
-  // Auto-merges any newly added DEFAULT_CATALOG breeds into saved catalog
-  const loadCatalog = () => {
-    try {
-      const saved = JSON.parse(localStorage.getItem(CATALOG_KEY) || "null");
-      if (Array.isArray(saved) && saved.length) {
-        const byId = new Map(saved.map((x) => [x.id, x]));
-        let changed = false;
-        for (const def of DEFAULT_CATALOG) {
-          if (!byId.has(def.id)) {
-            saved.push({ ...def });
-            changed = true;
-          } else {
-            const cur = byId.get(def.id);
-            if (!cur.species) {
-              cur.species = def.species;
-              changed = true;
-            }
-            if (!cur.aliases && def.aliases) {
-              cur.aliases = def.aliases;
-              changed = true;
-            }
-            if (!cur.sculptHighlights && def.sculptHighlights) {
-              cur.sculptHighlights = def.sculptHighlights;
-              changed = true;
-            }
+  function matchCatalogEntry(normLower, catalog) {
+    let bestMatch = null;
+    let bestScore = 0;
+    for (const entry of catalog) {
+      const keys = [entry.breed, ...(entry.matchKeys || "").split(",")]
+        .map((k) => k.trim().toLowerCase())
+        .filter((k) => k.length >= 3);
+      for (const k of keys) {
+        const paddedHit = normLower.includes(` ${k} `);
+        const substrHit = normLower.includes(k);
+        if (paddedHit || substrHit) {
+          const score = k.length * 10 + (paddedHit ? 5 : 0);
+          if (score > bestScore) {
+            bestScore = score;
+            bestMatch = entry;
           }
         }
-        if (changed) saveCatalog(saved);
-        return saved;
+      }
+    }
+    return bestMatch;
+  }
+
+  function parse3mfMetadata(filename, catalog) {
+    const base = String(filename || "").replace(/\.3mf$/i, "");
+    const normalized = base.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+    const normLower = ` ${normalized.toLowerCase()} `;
+    const { parsedWeight, parsedCapacity } = formatParsedUnits(base);
+    const bestMatch = matchCatalogEntry(normLower, catalog);
+    const fallbackBreed = normalized
+      .replace(/\d+(?:\.\d+)?\s*(kg|lbs?|ml|fl\s*\.?\s*oz)/gi, "")
+      .replace(/\b(complete|blank|and|lid|urn|cat|dog|memorial|v\d+)\b/gi, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return {
+      entry: bestMatch,
+      breed: bestMatch ? bestMatch.breed : titleCase(fallbackBreed) || "Unknown Breed",
+      parsedWeight,
+      parsedCapacity
+    };
+  }
+
+  // --- Persistence (GM_* storage, localStorage, and IndexedDB for Directory Handle) ---
+  function gmGet(key, fallback = null) {
+    try {
+      if (typeof GM_getValue === "function") {
+        const val = GM_getValue(key, undefined);
+        return val === undefined ? fallback : val;
       }
     } catch {}
+    return lsGet(key, fallback);
+  }
+
+  function gmSet(key, value) {
+    try {
+      if (typeof GM_setValue === "function") {
+        GM_setValue(key, value);
+        return;
+      }
+    } catch {}
+    lsSet(key, value);
+  }
+
+  function lsGet(key, fallback = null) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw === null) return fallback;
+      return JSON.parse(raw);
+    } catch {
+      return fallback;
+    }
+  }
+
+  function lsSet(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch {}
+  }
+
+  function loadBrief() {
+    const saved = lsGet(STATE_KEY, {});
+    const merged = { ...DEFAULT_BRIEF, ...(saved && typeof saved === "object" ? saved : {}) };
+    merged.tagTarget = Math.min(MAX_V3_TAGS, Math.max(1, Number(merged.tagTarget) || MAX_V3_TAGS));
+    return merged;
+  }
+
+  function saveBrief(brief) {
+    lsSet(STATE_KEY, brief);
+  }
+
+  function mergeDefaultCatalog(saved) {
+    const valid = saved.filter((x) => x && typeof x === "object" && x.id);
+    const byId = new Map(valid.map((x) => [x.id, x]));
+    let changed = false;
+    for (const def of DEFAULT_CATALOG) {
+      if (!byId.has(def.id)) {
+        saved.push({ ...def });
+        changed = true;
+        continue;
+      }
+      const cur = byId.get(def.id);
+      if (!cur.species) {
+        cur.species = def.species;
+        changed = true;
+      }
+      if (!cur.aliases && def.aliases) {
+        cur.aliases = def.aliases;
+        changed = true;
+      }
+      if (!cur.sculptHighlights && def.sculptHighlights) {
+        cur.sculptHighlights = def.sculptHighlights;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function loadCatalog() {
+    const saved = lsGet(CATALOG_KEY, null);
+    if (Array.isArray(saved) && saved.length) {
+      if (mergeDefaultCatalog(saved)) saveCatalog(saved);
+      return saved;
+    }
     const fresh = DEFAULT_CATALOG.map((x) => ({ ...x }));
     saveCatalog(fresh);
     return fresh;
-  };
-  const saveCatalog = (cat) => {
-    try {
-      localStorage.setItem(CATALOG_KEY, JSON.stringify(cat));
-    } catch {}
-  };
+  }
 
-  const loadCategories = () => {
-    try {
-      const saved = JSON.parse(localStorage.getItem(CATS_KEY) || "null");
-      if (Array.isArray(saved) && saved.length) return saved;
-    } catch {}
+  function saveCatalog(catalog) {
+    lsSet(CATALOG_KEY, catalog);
+  }
+
+  function loadCategories() {
+    const saved = lsGet(CATS_KEY, null);
+    if (Array.isArray(saved) && saved.length) return saved;
     return [...DEFAULT_CATEGORIES];
-  };
-  const saveCategories = (cats) => {
-    try {
-      localStorage.setItem(CATS_KEY, JSON.stringify(cats));
-    } catch {}
-  };
+  }
 
-  const loadCache = () => {
-    try {
-      const raw = JSON.parse(localStorage.getItem(CACHE_KEY) || "{}");
-      const now = Date.now();
-      for (const k of Object.keys(raw)) {
-        if (!raw[k] || now - raw[k].ts > CACHE_TTL_MS) delete raw[k];
-      }
-      return raw;
-    } catch {
-      return {};
-    }
-  };
-  const saveCache = (cache) => {
-    try {
-      localStorage.setItem(CACHE_KEY, JSON.stringify(cache));
-    } catch {}
-  };
+  function saveCategories(cats) {
+    lsSet(CATS_KEY, cats);
+  }
 
-  const loadPipeline = () => {
-    try {
-      return JSON.parse(sessionStorage.getItem(PIPELINE_KEY) || "null");
-    } catch {
-      return null;
+  function loadCache() {
+    const raw = lsGet(CACHE_KEY, {});
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const now = Date.now();
+    for (const k of Object.keys(raw)) {
+      if (!raw[k] || now - raw[k].ts > CACHE_TTL_MS) delete raw[k];
     }
-  };
-  const savePipeline = (p) => {
-    try {
-      if (p) sessionStorage.setItem(PIPELINE_KEY, JSON.stringify(p));
-      else sessionStorage.removeItem(PIPELINE_KEY);
-    } catch {}
-  };
+    return raw;
+  }
+
+  function saveCache(cache) {
+    lsSet(CACHE_KEY, cache);
+  }
 
   function openIDB() {
     return new Promise((resolve, reject) => {
@@ -806,627 +827,44 @@
     }
   }
 
-  // --- Filename Parser & Upload Folder Scanner ---
-  function parse3mfMetadata(filename, catalog) {
-    const base = String(filename || "").replace(/\.3mf$/i, "");
-    const normalized = base.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
-    const normLower = ` ${normalized.toLowerCase()} `;
+  // --- Copy Generators & Tag Verification Engine (Creator Center v3, 10-tag cap) ---
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
 
-    const kgM = base.match(/(\d+(?:\.\d+)?)\s*kg/i);
-    const lbsM = base.match(/(\d+(?:\.\d+)?)\s*lbs?/i);
-    const mlM = base.match(/(\d+(?:\.\d+)?)\s*ml/i);
-    const flozM = base.match(/(\d+(?:\.\d+)?)\s*fl\s*\.?\s*oz/i);
+  function decodeEntity(entity) {
+    const map = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'" };
+    const lower = entity.toLowerCase();
+    if (lower in map) return map[lower];
+    const isHex = lower.startsWith("&#x");
+    const cp = parseInt(entity.slice(isHex ? 3 : 2, -1), isHex ? 16 : 10);
+    return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : entity;
+  }
 
-    let parsedWeight = "";
-    if (kgM && lbsM) parsedWeight = `${kgM[1]} kg (${lbsM[1]} lbs)`;
-    else if (kgM) parsedWeight = `${kgM[1]} kg`;
-    else if (lbsM) parsedWeight = `${lbsM[1]} lbs`;
-
-    let parsedCapacity = "";
-    if (mlM && flozM) parsedCapacity = `${mlM[1]} ml (${flozM[1]} fl oz)`;
-    else if (mlM) parsedCapacity = `${mlM[1]} ml`;
-    else if (flozM) parsedCapacity = `${flozM[1]} fl oz`;
-
-    // Match strictly against Breed + Match Keywords (longest match wins; avoids alias collisions)
-    let bestMatch = null;
-    let bestScore = 0;
-    for (const entry of catalog) {
-      const keys = [entry.breed, ...(entry.matchKeys || "").split(",")]
-        .map((k) => k.trim().toLowerCase())
-        .filter((k) => k.length >= 3);
-
-      for (const k of keys) {
-        const paddedHit = normLower.includes(` ${k} `);
-        const substrHit = normLower.includes(k);
-        if (paddedHit || substrHit) {
-          const score = k.length * 10 + (paddedHit ? 5 : 0);
-          if (score > bestScore) {
-            bestScore = score;
-            bestMatch = entry;
-          }
-        }
-      }
-    }
-
-    let fallbackBreed = normalized
-      .replace(/\d+(?:\.\d+)?\s*(kg|lbs?|ml|fl\s*\.?\s*oz)/gi, "")
-      .replace(/\b(complete|blank|and|lid|urn|cat|dog|memorial|v\d+)\b/gi, "")
-      .replace(/\s+/g, " ")
+  function cleanText(s) {
+    return String(s || "")
+      .replace(/<\/?em>/gi, "")
+      .replace(/<[^>]*>/g, "")
+      .replace(/&(?:amp|lt|gt|quot|#39|#\d+|#x[0-9a-f]+);/gi, decodeEntity)
       .trim();
-
-    return {
-      entry: bestMatch,
-      breed: bestMatch ? bestMatch.breed : titleCase(fallbackBreed) || "Unknown Breed",
-      parsedWeight,
-      parsedCapacity
-    };
   }
 
-  async function scanUploadDirectory(dirHandle, allowPrompt = false) {
-    let perm = await dirHandle.queryPermission({ mode: "read" });
-    if (perm !== "granted") {
-      if (!allowPrompt) throw new Error("PERMISSION_REQUIRED");
-      perm = await dirHandle.requestPermission({ mode: "read" });
-      if (perm !== "granted") throw new Error("Folder read permission denied.");
-    }
-
-    const result = {
-      dirName: dirHandle.name,
-      file3mf: null,
-      cover1: null,
-      cover2: null,
-      video: null,
-      realMain: null,
-      realOthers: []
-    };
-
-    const IMG_RE = /\.(jpe?g|png|webp|jfif)$/i;
-    const VID_RE = /\.(mp4|mov)$/i;
-    const REAL_DIR_RE = /^(real[\s_-]*(photos?|pictures?|pics?|images?)|photos?|pictures?)$/i;
-
-    for await (const [name, handle] of dirHandle.entries()) {
-      const cleanName = name.trim();
-      const lower = cleanName.toLowerCase();
-
-      if (handle.kind === "file") {
-        if (/\.3mf$/i.test(lower) && !result.file3mf) {
-          result.file3mf = await handle.getFile();
-        } else if (/^cover[\s_-]*1(\.[a-z0-9]+)+$/i.test(lower) && IMG_RE.test(lower)) {
-          result.cover1 = await handle.getFile();
-        } else if (/^cover[\s_-]*2(\.[a-z0-9]+)+$/i.test(lower) && IMG_RE.test(lower)) {
-          result.cover2 = await handle.getFile();
-        } else if (VID_RE.test(lower) && !result.video) {
-          result.video = await handle.getFile();
-        }
-      } else if (handle.kind === "directory" && REAL_DIR_RE.test(cleanName)) {
-        for await (const [pName, pHandle] of handle.entries()) {
-          if (pHandle.kind !== "file") continue;
-          const file = await pHandle.getFile();
-          const isImage = IMG_RE.test(pName) || (file.type && file.type.startsWith("image/"));
-          if (!isImage) continue;
-
-          if (/^main(\.[a-z0-9]+)+$/i.test(pName.trim())) {
-            result.realMain = file;
-          } else {
-            result.realOthers.push(file);
-          }
-        }
-      }
-    }
-
-    for (let i = result.realOthers.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [result.realOthers[i], result.realOthers[j]] = [result.realOthers[j], result.realOthers[i]];
-    }
-
-    return result;
+  function hashString(s) {
+    let h = 0;
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    return h;
   }
 
-  // --- MakerWorld DOM, Formik & File Injection Helpers ---
-  function isVisible(el) {
-    if (!el) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  }
-
-  function getRouteStage() {
-    const p = location.pathname;
-    if (/\/my\/models\/publish/i.test(p)) return "step1_publish";
-    if (/\/my\/models\/drafts\/[^/]+\/createPrintProfile/i.test(p)) return "step3_profile";
-    if (/\/my\/models\/drafts\/[^/]+\/edit/i.test(p)) return "step2_model";
-    if (/\/my\/models\/[^/]+\/edit/i.test(p)) return "step2_model";
-    return "other";
-  }
-
-  function findFormik() {
-    const nodes = document.querySelectorAll("input, textarea, form, button, .ck-editor__editable");
-    const visited = new Set();
-    for (const el of nodes) {
-      const fk = Object.keys(el).find((k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"));
-      if (!fk) continue;
-      let f = el[fk];
-      for (let i = 0; i < 65 && f; i++, f = f.return) {
-        if (visited.has(f)) break;
-        visited.add(f);
-        const v = f.memoizedProps?.value;
-        if (v && typeof v.setFieldValue === "function" && v.values && typeof v.values === "object") {
-          if ("title" in v.values || "tags" in v.values || "profileSummary" in v.values || "model3Mf" in v.values) {
-            return v;
-          }
-        }
-      }
-    }
-    return null;
-  }
-
-  function findMountedCKEditors() {
-    const map = { summary: null, profileSummary: null, all: [] };
-    const nodes = [...document.querySelectorAll(".ck-editor__editable")].filter((el) => el.ckeditorInstance);
-    const stage = getRouteStage();
-
-    for (const el of nodes) {
-      if (!isVisible(el)) continue;
-      map.all.push(el.ckeditorInstance);
-
-      let contextText = "";
-      let p = el.parentElement;
-      for (let i = 0; i < 6 && p; i++, p = p.parentElement) {
-        const txt = p.innerText || "";
-        if (/Print Profile Description|Description/i.test(txt)) {
-          contextText = txt;
-          break;
-        }
-      }
-      if (/Print Profile Description/i.test(contextText)) map.profileSummary = el.ckeditorInstance;
-      else if (/\bDescription\b/i.test(contextText)) map.summary = el.ckeditorInstance;
-    }
-
-    if (map.all.length === 1 && !map.summary && !map.profileSummary) {
-      if (stage === "step3_profile") map.profileSummary = map.all[0];
-      else map.summary = map.all[0];
-    }
-    return map;
-  }
-
-  function getAncestorText(el, maxDepth = 8) {
-    let text = "";
-    let p = el.parentElement;
-    for (let i = 0; i < maxDepth && p; i++, p = p.parentElement) {
-      const t = (p.innerText || "").replace(/\s+/g, " ").trim();
-      if (t.length > text.length && t.length < 400) text = t;
-    }
-    return text;
-  }
-
-  function findFileInputs() {
-    const all = [...document.querySelectorAll('input[type="file"]')].filter(
-      (el) => !el.closest(`#${ROOT_ID}`) && !el.classList.contains("ck-hidden")
-    );
-
-    const out = {
-      file3mf: null,
-      cover43: null,
-      cover34: null,
-      video: null,
-      realPhotos: null,
-      designPhotos: null,
-      profilePhotos: null
-    };
-
-    const multiImageInputs = [];
-
-    for (const el of all) {
-      const acc = (el.accept || "").toLowerCase();
-      const ctx = getAncestorText(el, 7);
-
-      if (acc === ".3mf" || (/\.3mf/.test(acc) && !/\.stl/.test(acc))) {
-        if (!out.file3mf) out.file3mf = el;
-      } else if (/video\/mp4/i.test(acc) || /add video/i.test(ctx)) {
-        if (!out.video) out.video = el;
-      } else if (/image\//.test(acc) && !el.multiple) {
-        if (/4:3/i.test(ctx) && !out.cover43) out.cover43 = el;
-        else if (/3:4/i.test(ctx) && !out.cover34) out.cover34 = el;
-      } else if (/image\//.test(acc) && el.multiple) {
-        multiImageInputs.push({ el, ctx });
-      }
-    }
-
-    if (getRouteStage() === "step3_profile") {
-      out.profilePhotos = multiImageInputs[0]?.el || null;
-    } else {
-      for (const item of multiImageInputs) {
-        const deepCtx = getAncestorText(item.el, 11);
-        if (/real|actual|printed|physical/i.test(deepCtx) && !out.realPhotos) {
-          out.realPhotos = item.el;
-        } else if (/model picture|render|gallery|other picture/i.test(deepCtx) && !out.designPhotos) {
-          out.designPhotos = item.el;
-        }
-      }
-      if (!out.realPhotos && multiImageInputs.length >= 2) {
-        out.realPhotos = multiImageInputs[0].el;
-        out.designPhotos = multiImageInputs[1].el;
-      } else if (!out.realPhotos && multiImageInputs.length === 1) {
-        out.realPhotos = multiImageInputs[0].el;
-      }
-    }
-
-    return out;
-  }
-
-  function injectFilesToInput(inputEl, files) {
-    if (!inputEl) throw new Error("Target file input not found on page.");
-    const list = Array.isArray(files) ? files : [files];
-    const dt = new DataTransfer();
-    for (const f of list) dt.items.add(f);
-
-    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "files").set;
-    nativeSetter.call(inputEl, dt.files);
-    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
-    inputEl.dispatchEvent(new Event("change", { bubbles: true }));
-  }
-
-  function findActionButton(regex) {
-    const btns = [...document.querySelectorAll("button")].filter(
-      (b) => !b.closest(`#${ROOT_ID}`) && isVisible(b)
-    );
-    return btns.find((b) => regex.test((b.innerText || "").replace(/\s+/g, " ").trim())) || null;
-  }
-
-  function findCoverModalSubmitButton() {
-    const SUBMIT_RE = /^(submit|ok|confirm|save|apply|done|crop)$/i;
-    const COVER_HEAD_RE = /(web\/app\s*cover|cover\s*(4:3|3:4)|crop\s*(image|cover))/i;
-
-    const pickButton = (container) => {
-      const candidates = [...container.querySelectorAll('button, [role="button"], a, div, span')].filter(
-        (el) =>
-          !el.closest(`#${ROOT_ID}`) &&
-          isVisible(el) &&
-          !el.disabled &&
-          el.getAttribute("aria-disabled") !== "true"
-      );
-      return (
-        candidates.find((el) => el.tagName === "BUTTON" && SUBMIT_RE.test((el.innerText || "").trim())) ||
-        candidates.find((el) => el.getAttribute("role") === "button" && SUBMIT_RE.test((el.innerText || "").trim())) ||
-        candidates.find((el) => SUBMIT_RE.test((el.innerText || "").trim()) && el.children.length === 0) ||
-        null
-      );
-    };
-
-    const modalSelectors = [
-      '[role="dialog"]',
-      '[role="presentation"]',
-      '.MuiDialog-root',
-      '.MuiModal-root',
-      '.ant-modal-wrap',
-      '.ant-modal',
-      '[class*="modal" i]',
-      '[class*="dialog" i]',
-      '[class*="crop" i]'
-    ].join(", ");
-
-    const modals = [...document.querySelectorAll(modalSelectors)].filter(
-      (m) => !m.closest(`#${ROOT_ID}`) && isVisible(m)
-    );
-    for (const m of modals) {
-      const btn = pickButton(m);
-      if (btn) return btn;
-    }
-
-    const heading = [...document.querySelectorAll("div, span, h1, h2, h3, h4, p")]
-      .filter((el) => !el.closest(`#${ROOT_ID}`) && isVisible(el) && el.children.length <= 2)
-      .find((el) => {
-        const txt = (el.innerText || "").trim();
-        return txt.length > 0 && txt.length < 45 && COVER_HEAD_RE.test(txt);
-      });
-
-    if (heading) {
-      let container = heading.parentElement;
-      for (let i = 0; i < 6 && container && container !== document.body; i++, container = container.parentElement) {
-        const btn = pickButton(container);
-        if (btn) return btn;
-      }
-    }
-
-    return null;
-  }
-
-  function findDeleteModalConfirmButton() {
-    const DEL_HEAD_RE = /delete\s*image|are you sure you want to delete/i;
-    const DEL_BTN_RE = /^delete$/i;
-
-    const pickDelete = (container) => {
-      const candidates = [...container.querySelectorAll('button, [role="button"]')].filter(
-        (el) => !el.closest(`#${ROOT_ID}`) && isVisible(el) && !el.disabled
-      );
-      return candidates.find((el) => DEL_BTN_RE.test((el.innerText || "").trim())) || null;
-    };
-
-    const heading = [...document.querySelectorAll("div, span, h1, h2, h3, h4, p")]
-      .filter((el) => !el.closest(`#${ROOT_ID}`) && isVisible(el) && el.children.length <= 2)
-      .find((el) => DEL_HEAD_RE.test((el.innerText || "").trim()));
-
-    if (heading) {
-      let container = heading.parentElement;
-      for (let i = 0; i < 6 && container && container !== document.body; i++, container = container.parentElement) {
-        const btn = pickDelete(container);
-        if (btn) return btn;
-      }
-    }
-    return null;
-  }
-
-  // --- Step 2 BOM Filaments Automation ---
-  async function applyBomFilaments(logAuto, isAborted) {
-    const f = findFormik();
-    if (!f) return;
-
-    const existingJson = JSON.stringify(f.values.bomsOfFilaments || []);
-    if (DEFAULT_BOM_FILAMENTS.every((item) => existingJson.includes(item.code))) {
-      logAuto("✓ BOM PLA Matte filaments already added.");
-      return;
-    }
-
-    logAuto("Adding PLA Matte BOM filaments (Charcoal 11101, Ivory White 11100, Ash Gray 11102)...");
-
-    if (!f.values.bomsNeeded) {
-      f.setFieldValue("bomsNeeded", true, true);
-      await sleep(500);
-    }
-
-    const findAddFilamentsBtn = () =>
-      [...document.querySelectorAll('button, [role="button"], div, span')]
-        .filter((el) => !el.closest(`#${ROOT_ID}`) && isVisible(el))
-        .find((el) => /^\+?\s*Add more filaments$/i.test((el.innerText || "").replace(/\s+/g, " ").trim()));
-
-    if (!findAddFilamentsBtn()) {
-      const bomHeader = [...document.querySelectorAll("div, span, h2, h3, h4, p, label")]
-        .filter((el) => !el.closest(`#${ROOT_ID}`) && isVisible(el))
-        .find((el) => /^Add Bill of Materials$/i.test((el.innerText || "").trim()));
-      if (bomHeader) {
-        let row = bomHeader.parentElement;
-        for (let i = 0; i < 3 && row; i++, row = row.parentElement) {
-          const sw = row.querySelector('[role="switch"], button, input[type="checkbox"]');
-          if (sw && sw !== bomHeader) {
-            sw.click();
-            await sleep(600);
-            break;
-          }
-        }
-      }
-    }
-
-    const addFilBtn = await waitUntil(() => findAddFilamentsBtn(), { timeoutMs: 8000, isAborted }).catch(() => null);
-    if (!addFilBtn) {
-      logAuto("⚠ Could not find '+ Add more filaments' button; skipping BOM.");
-      return;
-    }
-
-    addFilBtn.scrollIntoView({ block: "center" });
-    await sleep(300);
-    addFilBtn.click();
-    await sleep(600);
-
-    let searchInput = null;
-    let filSection = addFilBtn.parentElement;
-    for (let i = 0; i < 6 && filSection && filSection !== document.body; i++, filSection = filSection.parentElement) {
-      const inputs = [...filSection.querySelectorAll('input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"])')]
-        .filter((el) => !el.closest(`#${ROOT_ID}`) && isVisible(el));
-      if (inputs.length) {
-        searchInput = inputs[inputs.length - 1];
-        break;
-      }
-    }
-
-    let selectedCount = 0;
-    for (const item of DEFAULT_BOM_FILAMENTS) {
-      if (isAborted && isAborted()) throw new Error("ABORTED");
-
-      if (searchInput) {
-        searchInput.focus();
-        searchInput.click();
-        setReactInputValue(searchInput, item.code);
-        await sleep(650);
-      }
-
-      const findOptionRow = () => {
-        const candidates = [...document.querySelectorAll("label, li, div, span")].filter((el) => {
-          if (el.closest(`#${ROOT_ID}`) || !isVisible(el)) return false;
-          const txt = (el.innerText || "").replace(/\s+/g, " ").trim();
-          if (!txt || txt.length > 130) return false;
-          return txt.includes(item.code) && item.spoolRe.test(txt) && !/refill/i.test(txt);
-        });
-        if (!candidates.length) return null;
-        candidates.sort((a, b) => (a.innerText || "").length - (b.innerText || "").length);
-        return candidates.find((el) => el.querySelector('input[type="checkbox"], [role="checkbox"]')) || candidates[0];
-      };
-
-      const row = await waitUntil(() => findOptionRow(), { timeoutMs: 5000, intervalMs: 250, isAborted }).catch(() => null);
-      if (row) {
-        const cb = row.querySelector('input[type="checkbox"]');
-        const isChecked = Boolean(cb?.checked || row.getAttribute("aria-checked") === "true" || row.querySelector('[aria-checked="true"]'));
-        if (!isChecked) {
-          (cb || row).click();
-          await sleep(350);
-        }
-        selectedCount++;
-        logAuto(`  ✓ Selected PLA Matte ${item.label} (${item.code})`);
-      } else {
-        logAuto(`  ⚠ Could not locate PLA Matte ${item.label} (${item.code}) in dropdown.`);
-      }
-    }
-
-    await sleep(350);
-    const confirmBtn = findActionButton(/^Confirm$/i);
-    if (confirmBtn) {
-      confirmBtn.click();
-      await waitUntil(
-        () => {
-          const cur = findFormik();
-          return (cur?.values?.bomsOfFilaments?.length || 0) >= Math.max(1, selectedCount) || !findActionButton(/^Confirm$/i);
-        },
-        { timeoutMs: 10000, isAborted }
-      ).catch(() => {});
-      logAuto(`✓ BOM filaments confirmed (${findFormik()?.values?.bomsOfFilaments?.length || selectedCount} added).`);
-    } else {
-      logAuto("⚠ BOM 'Confirm' button not found.");
-    }
-  }
-
-  async function removeDefaultProfileCover(profileInput, logAuto, isAborted) {
-    const f3 = findFormik();
-    const aux = Array.isArray(f3?.values?.auxiliaryPictures) ? f3.values.auxiliaryPictures : [];
-    const hasSingleDefaultCover = aux.length === 1 || (aux.length === 0 && Boolean(f3?.values?.profileCover));
-    if (!hasSingleDefaultCover) return false;
-
-    logAuto("Detected default cover photo in Print Profile Pictures. Removing it...");
-
-    let clickedDeleteIcon = false;
-    if (profileInput) {
-      let gallery = profileInput.parentElement;
-      let thumbImg = null;
-      for (let i = 0; i < 7 && gallery && gallery !== document.body; i++, gallery = gallery.parentElement) {
-        const imgs = [...gallery.querySelectorAll("img")].filter((img) => !img.closest(`#${ROOT_ID}`) && isVisible(img));
-        if (imgs.length > 0) {
-          thumbImg = imgs[0];
-          break;
-        }
-      }
-
-      if (thumbImg) {
-        const imgRect = thumbImg.getBoundingClientRect();
-        let card = thumbImg.parentElement;
-        for (let i = 0; i < 3 && card && card !== gallery; i++) {
-          const clickables = [...card.querySelectorAll('button, [role="button"], svg, span, div')].filter((el) => {
-            if (el === thumbImg || el.contains(thumbImg) || !isVisible(el)) return false;
-            const r = el.getBoundingClientRect();
-            return (
-              r.width <= 44 &&
-              r.height <= 44 &&
-              r.right >= imgRect.left + imgRect.width * 0.5 &&
-              r.top <= imgRect.top + imgRect.height * 0.5
-            );
-          });
-
-          if (clickables.length) {
-            clickables.sort((a, b) => {
-              const ra = a.getBoundingClientRect();
-              const rb = b.getBoundingClientRect();
-              const scoreA = (imgRect.right - ra.right) + (ra.top - imgRect.top);
-              const scoreB = (imgRect.right - rb.right) + (rb.top - imgRect.top);
-              return scoreA - scoreB;
-            });
-            const target = clickables[0];
-            const clickEl = target.tagName.toLowerCase() === "svg" && target.parentElement ? target.parentElement : target;
-            clickEl.click();
-            clickedDeleteIcon = true;
-            break;
-          }
-          card = card.parentElement;
-        }
-      }
-    }
-
-    if (clickedDeleteIcon) {
-      const start = Date.now();
-      let confirmed = false;
-      while (Date.now() - start < 5000) {
-        if (isAborted && isAborted()) throw new Error("ABORTED");
-        const delBtn = findDeleteModalConfirmButton();
-        if (delBtn) {
-          await sleep(250);
-          logAuto('Confirming "Delete" on Delete Image modal...');
-          delBtn.click();
-          confirmed = true;
-          break;
-        }
-        await sleep(200);
-      }
-
-      if (confirmed) {
-        await waitUntil(
-          () => {
-            const f = findFormik();
-            const remaining = Array.isArray(f?.values?.auxiliaryPictures) ? f.values.auxiliaryPictures.length : 0;
-            return remaining === 0 && !findDeleteModalConfirmButton();
-          },
-          { timeoutMs: 15000, isAborted }
-        );
-        logAuto("✓ Removed default cover photo from Print Profile.");
-        await sleep(500);
-        return true;
-      }
-    }
-
-    const fFallback = findFormik();
-    if (fFallback) {
-      logAuto("Clearing default Print Profile cover via Formik fallback...");
-      fFallback.setFieldValue("auxiliaryPictures", [], true);
-      fFallback.setFieldValue("profileCover", "", true);
-      await sleep(500);
+  function dedupeStrings(arr) {
+    const seen = new Set();
+    return arr.filter((t) => {
+      const k = String(t || "").trim().toLowerCase();
+      if (!k || seen.has(k)) return false;
+      seen.add(k);
       return true;
-    }
-    return false;
+    });
   }
 
-  function ensureProfileGuidelinesChecked(logAuto) {
-    const labelEl = [...document.querySelectorAll("label, div, span")]
-      .filter((el) => !el.closest(`#${ROOT_ID}`) && isVisible(el))
-      .find((el) => /Print Profile Guidelines/i.test((el.innerText || "").trim()) && (el.innerText || "").length < 180);
-
-    if (!labelEl) return false;
-
-    let container = labelEl;
-    let cb = null;
-    for (let i = 0; i < 4 && container && container !== document.body; i++, container = container.parentElement) {
-      cb = container.querySelector('input[type="checkbox"]');
-      if (cb) break;
-    }
-
-    if (cb && !cb.checked) {
-      logAuto('Checking "Print Profile Guidelines" checkbox...');
-      cb.click();
-      return true;
-    }
-    return false;
-  }
-
-  async function waitUntil(
-    predicate,
-    { timeoutMs = 120000, intervalMs = 350, autoConfirmModal = false, onModalClick = null, isAborted } = {}
-  ) {
-    const start = Date.now();
-    let modalFirstSeenAt = 0;
-    let lastModalClickAt = 0;
-
-    while (Date.now() - start < timeoutMs) {
-      if (isAborted && isAborted()) throw new Error("ABORTED");
-
-      if (autoConfirmModal) {
-        const submitBtn = findCoverModalSubmitButton();
-        if (submitBtn) {
-          const now = Date.now();
-          if (!modalFirstSeenAt) modalFirstSeenAt = now;
-          if (now - modalFirstSeenAt >= 800 && now - lastModalClickAt >= 3000) {
-            const label = (submitBtn.innerText || "Submit").trim();
-            submitBtn.click();
-            lastModalClickAt = now;
-            if (onModalClick) onModalClick(label);
-          }
-        } else {
-          modalFirstSeenAt = 0;
-        }
-      }
-
-      const val = predicate();
-      if (val) return val;
-      await sleep(intervalMs);
-    }
-    throw new Error("Timed out waiting for MakerWorld to finish processing.");
-  }
-
-  // --- Copy Generators (with Anti-Spam Phrasing Rotation) ---
   function buildUrnTitle(breedRaw, speciesKey, includeCustom) {
     const preset = SPECIES_PRESETS[speciesKey] || SPECIES_PRESETS.other;
     const breed = titleCase(breedRaw) || "Pet";
@@ -1445,30 +883,23 @@
           `${breed} Urn - Custom Name`,
           `${breed} Urn (Editable Name)`
         ]
-      : [`${fullSubject} Memorial Pet Urn`, `${fullSubject} Memorial Urn`, `${breed} Memorial Urn`, `${breed} Pet Urn`];
+      : [
+          `${fullSubject} Memorial Pet Urn`,
+          `${fullSubject} Memorial Urn`,
+          `${breed} Memorial Urn`,
+          `${breed} Pet Urn`
+        ];
 
     for (const opt of options) {
-      if (opt.length <= 50) return opt;
+      if (opt.length <= MAX_TITLE_LEN) return opt;
     }
-    return options[options.length - 1].slice(0, 50).trim();
+    return options[options.length - 1].slice(0, MAX_TITLE_LEN).trim();
   }
 
-  function generateUrnWriteups(b) {
-    const preset = SPECIES_PRESETS[b.species] || SPECIES_PRESETS.other;
-    const spLower = preset.word || "pet";
-    const breedClean = titleCase(b.breed) || "Breed";
-    const hasSp = preset.word && breedClean.toLowerCase().includes(preset.word);
-    const subjectFull = hasSp || !preset.word ? breedClean : `${breedClean} ${preset.label}`;
-    const subjectLower = hasSp || !preset.word ? breedClean : `${breedClean} ${spLower}`;
-
-    const title = buildUrnTitle(b.breed, b.species, b.includeCustom);
+  function buildUrnIntroAndSeries(b, subjectFull, subjectLower, closure, vIdx) {
     const highlights = b.sculptHighlights.trim()
       ? b.sculptHighlights.trim()
       : `distinctive silhouette and lifelike features of a ${subjectLower}`;
-
-    // Deterministic rotation seed per breed so consecutive listings vary naturally
-    const vIdx = hashString(`${breedClean}|${b.releaseNum || ""}`);
-    const closure = b.closureType || "flush screw-on bottom cap with a recessed finger-grip bar";
     const customPhrase = b.includeCustom ? "customizable name engraving on the base and " : "";
 
     const introTemplates = [
@@ -1477,10 +908,8 @@
       `Thoughtfully sculpted to honor the ${highlights}, this ${subjectFull} memorial urn blends the warmth of a decorative figurine with the function of a secure keepsake. It includes ${customPhrase}a ${closure} underneath.`,
       `A serene, minimalist memorial keepsake sculpted around the ${highlights}. Crafted to display like a timeless ceramic-style statue in your home, it combines ${customPhrase}a ${closure} for a neat, flush seal.`
     ];
-    const introParagraph = introTemplates[vIdx % introTemplates.length];
 
     const relNum = String(b.releaseNum || "").trim();
-    const prevList = String(b.previousReleases || "").trim();
     let seriesLine = `This ${subjectFull} Memorial Urn is part of my ongoing series of breed-specific pet urns.`;
     if (relNum === "1") {
       seriesLine = `This ${subjectFull} Memorial Urn is **Release #1** in my series of breed-specific pet memorial urns.`;
@@ -1493,80 +922,27 @@
       seriesLine = seriesVariants[(vIdx + 1) % seriesVariants.length];
     }
 
-    const sampleName = b.sampleName.trim();
-    const hasName = b.includeCustom && Boolean(sampleName);
-    const supportsNote =
-      b.supports === "none"
-        ? "**Not required.** Bambu Studio will flag minor overhang warnings—these can be **safely ignored**. Adding supports significantly increases print time and surface cleanup, whereas printing support-free leaves only tiny underside blemishes that clean up in seconds by hand."
-        : "**Tree supports (build plate only)** are recommended for clean overhangs and easy removal.";
+    return { introParagraph: introTemplates[vIdx % introTemplates.length], seriesLine };
+  }
 
-    const supportsBullet =
-      b.supports === "none"
-        ? "• **Support-Free Design:** Engineered to print cleanly without supports."
-        : "• **Clean Support Geometry:** Designed to print cleanly with light tree supports.";
+  function buildUrnCustomSection(b, hasName, sampleName) {
+    if (!b.includeCustom) return "";
+    return [
+      "## HOW TO CUSTOMIZE THE NAME IN BAMBU STUDIO",
+      hasName
+        ? `"${sampleName}" is already set up as an editable text object inside the .3mf print profile:`
+        : "The base includes an editable text object inside the .3mf print profile:",
+      "1. Open the print profile in **Bambu Studio**.",
+      "2. In the left sidebar, switch from **Global** to the **Objects** tab.",
+      hasName
+        ? `3. Locate the **text_shape** ("${sampleName}") under the urn object, right-click it, and click **Edit Text** (or select it and click the **T** icon in the top toolbar).`
+        : "3. Locate the **text_shape** under the urn object, right-click it, and click **Edit Text** (or select it and click the **T** icon in the top toolbar).",
+      "4. Enter your pet's name, adjust the font size slightly if using a longer name, and slice.",
+      "(Prefer a plain base with no text? Simply delete the text object before slicing.)"
+    ].join("\n");
+  }
 
-    const customFeature = b.includeCustom
-      ? "• **Editable Name in Bambu Studio:** Personalize the curved base with your pet's name in seconds (no CAD software required).\n"
-      : "";
-
-    const customSection = b.includeCustom
-      ? [
-          "## HOW TO CUSTOMIZE THE NAME IN BAMBU STUDIO",
-          hasName
-            ? `"${sampleName}" is already set up as an editable text object inside the .3mf print profile:`
-            : "The base includes an editable text object inside the .3mf print profile:",
-          "1. Open the print profile in **Bambu Studio**.",
-          "2. In the left sidebar, switch from **Global** to the **Objects** tab.",
-          hasName
-            ? `3. Locate the **text_shape** ("${sampleName}") under the urn object, right-click it, and click **Edit Text** (or select it and click the **T** icon in the top toolbar).`
-            : "3. Locate the **text_shape** under the urn object, right-click it, and click **Edit Text** (or select it and click the **T** icon in the top toolbar).",
-          "4. Enter your pet's name, adjust the font size slightly if using a longer name, and slice.",
-          "(Prefer a plain base with no text? Simply delete the text object before slicing.)"
-        ].join("\n")
-      : "";
-
-    const otherBreedPrompt = b.species === "dog" ? "dog or cat breed" : "cat or dog breed";
-    const exploreVariants = [
-      `Looking for another breed? Browse my profile for the rest of the series (${b.seriesPlanned || "over two dozen"} breed-specific urns and counting). **Leave a comment with your pet's breed** to help decide which ones I sculpt next.`,
-      `Want to see a different ${otherBreedPrompt}? Check out the other memorial urns on my profile and **drop your breed request in the comments**—community requests guide every new release.`
-    ];
-    const prevExplore = exploreVariants[vIdx % exploreVariants.length];
-
-    const descParts = [
-      introParagraph,
-      seriesLine,
-      [
-        "## KEY FEATURES",
-        customFeature.trimEnd(),
-        `• **Secure Screw-On Cap:** Features clean internal threads and a ${closure} so it twists shut neatly. (Add a small drop of superglue or silicone to the threads if you prefer a permanent seal.)`,
-        supportsBullet,
-        "• **Rescalable Capacity:** Easily adjust the overall size in Bambu Studio to fit your pet."
-      ]
-        .filter(Boolean)
-        .join("\n"),
-      [
-        "## CAPACITY & SIZING",
-        `• **Default Capacity:** ~${b.capacity} — ideal for a ${spLower} with a live weight of approximately **${b.petWeight}**.`,
-        "• **Scaling Tip:** If you scale the model up or down for a larger or smaller pet, make sure to **select and scale both the urn and the screw-on cap together** by the exact same percentage so the threads remain a smooth fit."
-      ].join("\n"),
-      customSection,
-      [
-        "## PRINT SETTINGS & RECOMMENDATIONS",
-        `• **Recommended Filament:** **${b.filament}** delivers a refined ceramic-like finish that brings out the sculpted details best.`,
-        `• **Supports:** ${supportsNote}`,
-        b.extraFineHours
-          ? `• **Extra-Fine Profile (~${b.extraFineHours} hours):** Used for the photos shown—recommended for the sharpest detail on the face, sculpted texture, and smooth threads.`
-          : "",
-        b.standardHours
-          ? `• **Standard Profile (~${b.standardHours} hours):** A great choice if you need a faster print.`
-          : ""
-      ]
-        .filter(Boolean)
-        .join("\n"),
-      `## EXPLORE THE SERIES & REQUEST YOUR PET'S BREED\n${prevExplore}`,
-      b.includeBoostInDesc ? `## SUPPORT THE SERIES\n${DEFAULT_BOOST_TEXT}` : ""
-    ].filter(Boolean);
-
+  function buildUrnCommunityPost(b, subjectFull, relNum, otherBreedPrompt, vIdx) {
     const postFeatures = [
       b.capacity ? `sized at ~${b.capacity}` : "",
       b.supports === "none" ? "prints support-free" : "prints cleanly",
@@ -1581,13 +957,14 @@
       `Just published the ${subjectFull} Memorial Urn${relNum ? ` (Release #${relNum})` : ""}! Designed to look like a calm matte sculpture, it's ${postFeatures}. Let me know which ${otherBreedPrompt} you'd like to see next!`,
       `The ${subjectFull} Memorial Urn is now live${relNum ? ` as Release #${relNum}` : ""} in my pet memorial series! It is ${postFeatures}. Check my profile for other breeds and comment your next breed request below!`
     ];
-    let communityPost = postTemplates[vIdx % postTemplates.length];
-    if (communityPost.length > 500) communityPost = communityPost.slice(0, 500);
+    return postTemplates[vIdx % postTemplates.length].slice(0, MAX_POST_LEN);
+  }
 
-    const profileDesc = [
+  function buildUrnProfileDesc(b, spLower, hasName, sampleName) {
+    return [
       b.extraFineHours
         ? `**Extra-Fine Detail Profile (~${b.extraFineHours} hours)** — tuned for smooth sculpting, crisp details, and clean cap threads.`
-        : `**Recommended Detail Profile** — tuned for smooth sculpting, crisp details, and clean cap threads.`,
+        : "**Recommended Detail Profile** — tuned for smooth sculpting, crisp details, and clean cap threads.",
       b.supports === "none"
         ? "• **Print Without Supports:** Safely ignore any slicer overhang warnings. Supports are not needed and will only add print time and cleanup; any tiny underside blemishes clean up in seconds by hand."
         : "• **Supports:** Tree supports (build plate only) are enabled for clean overhangs.",
@@ -1602,18 +979,87 @@
     ]
       .filter(Boolean)
       .join("\n");
+  }
+
+  function buildUrnSettingsSection(b) {
+    const supportsNote =
+      b.supports === "none"
+        ? "**Not required.** Bambu Studio will flag minor overhang warnings—these can be **safely ignored**. Adding supports significantly increases print time and surface cleanup, whereas printing support-free leaves only tiny underside blemishes that clean up in seconds by hand."
+        : "**Tree supports (build plate only)** are recommended for clean overhangs and easy removal.";
+    return [
+      "## PRINT SETTINGS & RECOMMENDATIONS",
+      `• **Recommended Filament:** **${b.filament}** delivers a refined ceramic-like finish that brings out the sculpted details best.`,
+      `• **Supports:** ${supportsNote}`,
+      b.extraFineHours
+        ? `• **Extra-Fine Profile (~${b.extraFineHours} hours):** Used for the photos shown—recommended for the sharpest detail on the face, sculpted texture, and smooth threads.`
+        : "",
+      b.standardHours
+        ? `• **Standard Profile (~${b.standardHours} hours):** A great choice if you need a faster print.`
+        : ""
+    ].filter(Boolean).join("\n");
+  }
+
+  function buildUrnKeyFeatures(b, closure) {
+    const supportsBullet =
+      b.supports === "none"
+        ? "• **Support-Free Design:** Engineered to print cleanly without supports."
+        : "• **Clean Support Geometry:** Designed to print cleanly with light tree supports.";
+    return [
+      "## KEY FEATURES",
+      b.includeCustom
+        ? "• **Editable Name in Bambu Studio:** Personalize the curved base with your pet's name in seconds (no CAD software required)."
+        : "",
+      `• **Secure Screw-On Cap:** Features clean internal threads and a ${closure} so it twists shut neatly. (Add a small drop of superglue or silicone to the threads if you prefer a permanent seal.)`,
+      supportsBullet,
+      "• **Rescalable Capacity:** Easily adjust the overall size in Bambu Studio to fit your pet."
+    ].filter(Boolean).join("\n");
+  }
+
+  function generateUrnWriteups(b) {
+    const preset = SPECIES_PRESETS[b.species] || SPECIES_PRESETS.other;
+    const spLower = preset.word || "pet";
+    const breedClean = titleCase(b.breed) || "Breed";
+    const hasSp = preset.word && breedClean.toLowerCase().includes(preset.word);
+    const subjectFull = hasSp || !preset.word ? breedClean : `${breedClean} ${preset.label}`;
+    const subjectLower = hasSp || !preset.word ? breedClean : `${breedClean} ${spLower}`;
+    const vIdx = hashString(`${breedClean}|${b.releaseNum || ""}`);
+    const closure = b.closureType || "flush screw-on bottom cap with a recessed finger-grip bar";
+    const relNum = String(b.releaseNum || "").trim();
+    const sampleName = b.sampleName.trim();
+    const hasName = b.includeCustom && Boolean(sampleName);
+    const { introParagraph, seriesLine } = buildUrnIntroAndSeries(
+      b, subjectFull, subjectLower, closure, vIdx
+    );
+    const otherBreedPrompt = b.species === "dog" ? "dog or cat breed" : "cat or dog breed";
+    const exploreVariants = [
+      `Looking for another breed? Browse my profile for the rest of the series (${b.seriesPlanned || "over two dozen"} breed-specific urns and counting). **Leave a comment with your pet's breed** to help decide which ones I sculpt next.`,
+      `Want to see a different ${otherBreedPrompt}? Check out the other memorial urns on my profile and **drop your breed request in the comments**—community requests guide every new release.`
+    ];
+    const descParts = [
+      introParagraph,
+      seriesLine,
+      buildUrnKeyFeatures(b, closure),
+      [
+        "## CAPACITY & SIZING",
+        `• **Default Capacity:** ~${b.capacity} — ideal for a ${spLower} with a live weight of approximately **${b.petWeight}**.`,
+        "• **Scaling Tip:** If you scale the model up or down for a larger or smaller pet, make sure to **select and scale both the urn and the screw-on cap together** by the exact same percentage so the threads remain a smooth fit."
+      ].join("\n"),
+      buildUrnCustomSection(b, hasName, sampleName),
+      buildUrnSettingsSection(b),
+      `## EXPLORE THE SERIES & REQUEST YOUR PET'S BREED\n${exploreVariants[vIdx % exploreVariants.length]}`
+    ].filter(Boolean);
 
     return {
-      title,
+      title: buildUrnTitle(b.breed, b.species, b.includeCustom),
       categoryId: 405,
       description: descParts.join("\n\n"),
-      communityPost,
-      profileDescription: profileDesc
+      communityPost: buildUrnCommunityPost(b, subjectFull, relNum, otherBreedPrompt, vIdx),
+      profileDescription: buildUrnProfileDesc(b, spLower, hasName, sampleName)
     };
   }
 
   function generateGeneralWriteups(b) {
-    const title = (b.genName || "Untitled 3D Print Model").trim().slice(0, 50);
+    const title = (b.genName || "Untitled 3D Print Model").trim().slice(0, MAX_TITLE_LEN);
     const featureLines = (b.genFeatures || "")
       .split("\n")
       .map((l) => l.trim())
@@ -1634,20 +1080,18 @@
         `• **Recommended Filament:** ${b.genFilament || "Bambu PLA"}`,
         `• **Supports:** ${supportsText}`,
         b.genPrintTime.trim() ? `• **Estimated Print Time:** ${b.genPrintTime.trim()}` : ""
-      ]
-        .filter(Boolean)
-        .join("\n"),
-      b.includeBoostInDesc ? `## SUPPORT MY WORK\n${DEFAULT_BOOST_TEXT}` : ""
+      ].filter(Boolean).join("\n")
     ].filter(Boolean);
 
     const pitch = (b.genPostPitch || "").trim();
     const communityPost = (
       pitch ||
       `Just uploaded my new ${title}! ${b.genSupports === "none" ? "Prints cleanly without supports." : "Ready to print."} Let me know what you think or what variation you'd like to see next in the comments!`
-    ).slice(0, 500);
+    ).slice(0, MAX_POST_LEN);
 
     const profileDesc = [
-      b.genProfileNotes.trim() || `**Tested Print Profile**${b.genPrintTime.trim() ? ` (${b.genPrintTime.trim()})` : ""} — verified for clean surfaces and reliable tolerances.`,
+      b.genProfileNotes.trim() ||
+        `**Tested Print Profile**${b.genPrintTime.trim() ? ` (${b.genPrintTime.trim()})` : ""} — verified for clean surfaces and reliable tolerances.`,
       `• **Supports:** ${supportsText}`,
       `• **Recommended Filament:** ${b.genFilament || "Bambu PLA"}`
     ].join("\n");
@@ -1661,20 +1105,26 @@
     };
   }
 
-  // --- Tag Verification Engine ---
-  const getCount = (item) => {
+  function getSuggestCount(item) {
     const entries = Object.entries(item);
     const named = entries.find(
-      ([k, v]) => /count|num|total|cnt|hot|freq|used|model|design/i.test(k) && v !== "" && v !== null && !isNaN(Number(v))
+      ([k, v]) =>
+        /count|num|total|cnt|hot|freq|used|model|design/i.test(k) &&
+        v !== "" &&
+        v !== null &&
+        !isNaN(Number(v))
     );
     if (named) return Number(named[1]);
     const fallback = entries.find(
-      ([k, v]) => typeof v === "number" && Number.isFinite(v) && !/^(id|.*id|type|code|status|index|rank)$/i.test(k)
+      ([k, v]) =>
+        typeof v === "number" &&
+        Number.isFinite(v) &&
+        !/^(id|.*id|type|code|status|index|rank)$/i.test(k)
     );
     return fallback ? fallback[1] : 0;
-  };
+  }
 
-  const extractItems = (obj, out) => {
+  function extractSuggestItems(obj, out) {
     if (!obj) return;
     if (Array.isArray(obj)) {
       for (const item of obj) {
@@ -1682,68 +1132,69 @@
           const t = cleanText(item);
           if (t) out.push({ tag: t, count: 0 });
         } else if (item && typeof item === "object") {
-          const raw = item.name ?? item.tag ?? item.tagName ?? item.keyword ?? item.label ?? item.text ?? item.value;
+          const raw =
+            item.name ?? item.tag ?? item.tagName ?? item.keyword ??
+            item.label ?? item.text ?? item.value;
           if (typeof raw === "string") {
             const t = cleanText(raw);
-            if (t) out.push({ tag: t, count: getCount(item) });
+            if (t) out.push({ tag: t, count: getSuggestCount(item) });
           } else {
-            extractItems(Object.values(item), out);
+            extractSuggestItems(Object.values(item), out);
           }
         }
       }
     } else if (typeof obj === "object") {
-      extractItems(Object.values(obj), out);
+      extractSuggestItems(Object.values(obj), out);
     }
-  };
+  }
+
+  function expandBreedCandidates(breedTerms, spWord) {
+    const out = [];
+    for (const term of breedTerms) {
+      out.push(term);
+      if (spWord && !term.toLowerCase().includes(spWord)) {
+        out.push(
+          `${term} ${spWord}`,
+          `${term} ${spWord} urn`,
+          `${term} ${spWord} 3d print`,
+          `${term} ${spWord} breed`
+        );
+      }
+      out.push(
+        `${term} urn`, `${term} memorial`, `${term} statue`, `${term} figurine`, `${term} bust`
+      );
+    }
+    return dedupeStrings(out);
+  }
 
   function buildTagPlan(brief) {
-    const dedupe = (arr) => {
-      const seen = new Set();
-      return arr.filter((t) => {
-        const k = t.trim().toLowerCase();
-        if (!k || seen.has(k)) return false;
-        seen.add(k);
-        return true;
-      });
-    };
-
     if (brief.mode === "general") {
-      const seeds = dedupe(
-        [brief.genName, ...String(brief.genSeeds || "").split(",")].map((s) => s.trim()).filter(Boolean)
+      const seeds = dedupeStrings(
+        [brief.genName, ...String(brief.genSeeds || "").split(",")]
+          .map((s) => s.trim())
+          .filter(Boolean)
       );
       return {
         discoverSeeds: seeds,
         candidates: seeds.map((term) => ({ term, tier: "breed" })),
-        filterJunk: false
+        filterJunk: false,
+        maxTags: MAX_V3_TAGS
       };
     }
 
     const preset = SPECIES_PRESETS[brief.species] || SPECIES_PRESETS.other;
-    const spWord = preset.word;
-    const breedTerms = [brief.breed, ...String(brief.aliases || "").split(",")].map((s) => s.trim()).filter(Boolean);
-
-    const breedCore = [];
-    for (const term of breedTerms) {
-      const lower = term.toLowerCase();
-      breedCore.push(term);
-      if (spWord && !lower.includes(spWord)) {
-        breedCore.push(`${term} ${spWord}`);
-        breedCore.push(`${term} ${spWord} urn`);
-        breedCore.push(`${term} ${spWord} 3d print`);
-        breedCore.push(`${term} ${spWord} breed`);
-      }
-      breedCore.push(`${term} urn`, `${term} memorial`, `${term} statue`, `${term} figurine`, `${term} bust`);
-    }
-
-    const tierBreed = dedupe(breedCore);
+    const breedTerms = [brief.breed, ...String(brief.aliases || "").split(",")]
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const tierBreed = expandBreedCandidates(breedTerms, preset.word);
     const breedSet = new Set(tierBreed.map((t) => t.toLowerCase()));
-    const tierCore = dedupe([
+    const tierCore = dedupeStrings([
       ...preset.core,
       ...SHARED_URN_CORE,
       ...(brief.includeCustom ? CUSTOM_CORE : [])
     ]).filter((t) => !breedSet.has(t.toLowerCase()));
     const coreSet = new Set([...breedSet, ...tierCore.map((t) => t.toLowerCase())]);
-    const tierExtra = dedupe([
+    const tierExtra = dedupeStrings([
       ...preset.extra,
       ...(brief.includeStatue ? STATUE_EXTRA : ["pet", "pets"])
     ]).filter((t) => !coreSet.has(t.toLowerCase()));
@@ -1755,56 +1206,112 @@
         ...tierCore.map((term) => ({ term, tier: "core" })),
         ...tierExtra.map((term) => ({ term, tier: "extra" }))
       ],
-      filterJunk: true
+      filterJunk: true,
+      maxTags: MAX_V3_TAGS
     };
+  }
+
+  function buildDoorbellTagPlan(tagsObj) {
+    const src = tagsObj && typeof tagsObj === "object" ? tagsObj : {};
+    const toList = (val) => (Array.isArray(val) ? val : []).map((t) => String(t || "").trim());
+    const tierDoorbell = dedupeStrings(toList(src.tier_doorbell));
+    const doorbellSet = new Set(tierDoorbell.map((t) => t.toLowerCase()));
+    const tierTheme = dedupeStrings(toList(src.tier_theme)).filter(
+      (t) => !doorbellSet.has(t.toLowerCase())
+    );
+    const themeSet = new Set([...doorbellSet, ...tierTheme.map((t) => t.toLowerCase())]);
+    const tierDesign = dedupeStrings(toList(src.tier_design)).filter(
+      (t) => !themeSet.has(t.toLowerCase())
+    );
+    const fallback = dedupeStrings(toList(src.fallback_top_10)).slice(0, MAX_V3_TAGS);
+    return {
+      discoverSeeds: [...tierDoorbell, ...tierTheme].slice(0, 6),
+      candidates: [
+        ...tierDoorbell.map((term) => ({ term, tier: "breed" })),
+        ...tierTheme.map((term) => ({ term, tier: "core" })),
+        ...tierDesign.map((term) => ({ term, tier: "extra" }))
+      ],
+      fallback,
+      filterJunk: false,
+      maxTags: MAX_V3_TAGS
+    };
+  }
+
+  async function querySuggestTerm(term, seedSet, filterJunk, cache) {
+    const key = term.toLowerCase();
+    try {
+      const url = `${SUGGEST_URL}?keyword=${encodeURIComponent(term)}&type=design_tag`;
+      const res = await fetch(url, { credentials: "include" });
+      if (!res.ok) return;
+      const items = [];
+      extractSuggestItems(await res.json(), items);
+      const byKey = new Map();
+      for (const it of items) {
+        const k = it.tag.toLowerCase();
+        const prev = byKey.get(k);
+        if (!prev || it.count > prev.count) byKey.set(k, it);
+      }
+      const exact = byKey.get(key);
+      const bonus = seedSet.has(key)
+        ? [...byKey.values()].filter(
+            (it) => it.tag.toLowerCase() !== key && (!filterJunk || !JUNK_BONUS_RE.test(it.tag))
+          )
+        : [];
+      cache[key] = {
+        exists: Boolean(exact),
+        tag: exact ? exact.tag : term,
+        count: exact ? exact.count : 0,
+        bonus,
+        ts: Date.now()
+      };
+    } catch {}
+  }
+
+  function rankVerifiedTags(plan, cache) {
+    const verifiedMap = new Map();
+    const tierRank = { breed: 0, core: 1, extra: 2 };
+    for (const c of plan.candidates) {
+      const entry = cache[c.term.toLowerCase()];
+      if (entry && entry.exists) {
+        const k = entry.tag.toLowerCase();
+        if (!verifiedMap.has(k)) {
+          verifiedMap.set(k, { tag: entry.tag, count: entry.count, tier: c.tier });
+        }
+      }
+    }
+    const bonusList = [];
+    for (const seed of plan.discoverSeeds) {
+      const entry = cache[seed.toLowerCase()];
+      if (!entry || !Array.isArray(entry.bonus)) continue;
+      for (const b of entry.bonus) {
+        const k = b.tag.toLowerCase();
+        if (!verifiedMap.has(k) && !bonusList.some((x) => x.tag.toLowerCase() === k)) {
+          bonusList.push({ tag: b.tag, count: b.count, tier: "bonus" });
+        }
+      }
+    }
+    const verified = [...verifiedMap.values()].sort(
+      (a, b) => tierRank[a.tier] - tierRank[b.tier] || b.count - a.count
+    );
+    const bonus = bonusList.sort((a, b) => b.count - a.count);
+    const cap = Math.min(plan.maxTags || MAX_V3_TAGS, MAX_V3_TAGS);
+    const fallback = Array.isArray(plan.fallback) ? plan.fallback : [];
+    const recommended = dedupeStrings([...verified.map((v) => v.tag), ...fallback]).slice(0, cap);
+    return { verified, bonus, recommended };
   }
 
   async function verifyTags(plan, onProgress) {
     const cache = loadCache();
-    const toQuery = [];
     const seedSet = new Set(plan.discoverSeeds.map((s) => s.toLowerCase()));
-
-    for (const c of plan.candidates) {
-      const key = c.term.toLowerCase();
-      if (!cache[key]) toQuery.push(c.term);
-    }
+    const toQuery = plan.candidates
+      .filter((c) => !cache[c.term.toLowerCase()])
+      .map((c) => c.term);
 
     let queried = 0;
     for (let i = 0; i < toQuery.length; i += 6) {
       const batch = toQuery.slice(i, i + 6);
       await Promise.all(
-        batch.map(async (term) => {
-          const key = term.toLowerCase();
-          try {
-            const res = await fetch(`${SUGGEST_URL}?keyword=${encodeURIComponent(term)}&type=design_tag`, {
-              credentials: "include"
-            });
-            if (!res.ok) return;
-            const items = [];
-            extractItems(await res.json(), items);
-
-            const byKey = new Map();
-            for (const it of items) {
-              const k = it.tag.toLowerCase();
-              const prev = byKey.get(k);
-              if (!prev || it.count > prev.count) byKey.set(k, it);
-            }
-            const exact = byKey.get(key);
-            const bonus = seedSet.has(key)
-              ? [...byKey.values()].filter(
-                  (it) => it.tag.toLowerCase() !== key && (!plan.filterJunk || !JUNK_BONUS_RE.test(it.tag))
-                )
-              : [];
-
-            cache[key] = {
-              exists: Boolean(exact),
-              tag: exact ? exact.tag : term,
-              count: exact ? exact.count : 0,
-              bonus,
-              ts: Date.now()
-            };
-          } catch {}
-        })
+        batch.map((term) => querySuggestTerm(term, seedSet, plan.filterJunk, cache))
       );
       queried += batch.length;
       if (onProgress) onProgress(queried, toQuery.length);
@@ -1812,1426 +1319,2462 @@
     }
     saveCache(cache);
 
-    const verifiedMap = new Map();
-    const tierRank = { breed: 0, core: 1, extra: 2 };
-    for (const c of plan.candidates) {
-      const entry = cache[c.term.toLowerCase()];
-      if (entry && entry.exists) {
-        const k = entry.tag.toLowerCase();
-        if (!verifiedMap.has(k)) verifiedMap.set(k, { tag: entry.tag, count: entry.count, tier: c.tier });
-      }
-    }
-
-    const bonusList = [];
-    for (const seed of plan.discoverSeeds) {
-      const entry = cache[seed.toLowerCase()];
-      if (entry && Array.isArray(entry.bonus)) {
-        for (const b of entry.bonus) {
-          const k = b.tag.toLowerCase();
-          if (!verifiedMap.has(k) && !bonusList.some((x) => x.tag.toLowerCase() === k)) {
-            bonusList.push({ tag: b.tag, count: b.count, tier: "bonus" });
-          }
-        }
-      }
-    }
-
+    const { verified, bonus, recommended } = rankVerifiedTags(plan, cache);
     return {
-      verified: [...verifiedMap.values()].sort((a, b) => tierRank[a.tier] - tierRank[b.tier] || b.count - a.count),
-      bonus: bonusList.sort((a, b) => b.count - a.count),
+      verified,
+      bonus,
+      recommended,
       cachedHits: plan.candidates.length - toQuery.length,
       apiCalls: toQuery.length
     };
   }
 
-  // --- Form Text Injection ---
-  function applyTagsToFormik(newTags, mode = "replace") {
-    const formik = findFormik();
-    if (!formik) throw new Error("Form not ready.");
-    const existing = Array.isArray(formik.values.tags) ? formik.values.tags : [];
-    const source = mode === "merge" ? [...existing, ...newTags] : newTags;
-    const seen = new Set();
-    const finalList = [];
-    for (const t of source) {
-      const k = t.trim().toLowerCase();
-      if (k && !seen.has(k)) {
-        seen.add(k);
-        finalList.push(t.trim());
+  // --- Pure Zero-Dependency Markdown -> CKEditor HTML Converter ---
+  const HTML_ESCAPE_MAP = {
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  };
+
+  function escapeHtml(str) {
+    return String(str == null ? "" : str).replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
+  }
+
+  function formatInlineMarkdown(text) {
+    const parts = String(text || "").split(/(`[^`]+`)/g);
+    return parts
+      .map((part) => {
+        if (part.length >= 2 && part.startsWith("`") && part.endsWith("`")) {
+          return `<code>${escapeHtml(part.slice(1, -1))}</code>`;
+        }
+        return escapeHtml(part)
+          .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+          .replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, "$1<em>$2</em>");
+      })
+      .join("");
+  }
+
+  function splitTableRow(line) {
+    let trimmed = line.trim();
+    if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+    if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+    return trimmed.split("|").map((cell) => cell.trim());
+  }
+
+  function isTableSeparator(line) {
+    const cells = splitTableRow(line);
+    return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+  }
+
+  function renderTableHtml(lines, startIndex) {
+    const headers = splitTableRow(lines[startIndex]);
+    const headHtml = headers.map((h) => `<th>${formatInlineMarkdown(h)}</th>`).join("");
+    const bodyRows = [];
+    let idx = startIndex + 2;
+    while (idx < lines.length && lines[idx].trim().includes("|")) {
+      const cells = splitTableRow(lines[idx]);
+      const row = headers
+        .map((_, ci) => `<td>${formatInlineMarkdown(cells[ci] || "")}</td>`)
+        .join("");
+      bodyRows.push(`<tr>${row}</tr>`);
+      idx += 1;
+    }
+    const bodyHtml = bodyRows.join("");
+    return {
+      html: `<table><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table>`,
+      nextIndex: idx
+    };
+  }
+
+  function renderHeadingHtml(trimmed) {
+    if (trimmed.startsWith("### ")) return `<h3>${formatInlineMarkdown(trimmed.slice(4))}</h3>`;
+    if (trimmed.startsWith("## ")) return `<h2>${formatInlineMarkdown(trimmed.slice(3))}</h2>`;
+    if (trimmed.startsWith("# ")) return `<h1>${formatInlineMarkdown(trimmed.slice(2))}</h1>`;
+    return "";
+  }
+
+  function flushBlockState(state, out) {
+    if (state.listType) {
+      out.push(state.listType === "ul" ? "</ul>" : "</ol>");
+      state.listType = null;
+    }
+    if (state.quoteLines.length) {
+      const body = state.quoteLines.map((l) => `<p>${formatInlineMarkdown(l)}</p>`).join("");
+      out.push(`<blockquote>${body}</blockquote>`);
+      state.quoteLines = [];
+    }
+  }
+
+  function appendListItem(state, out, listType, content) {
+    if (state.quoteLines.length) flushBlockState(state, out);
+    if (state.listType !== listType) {
+      if (state.listType) out.push(state.listType === "ul" ? "</ul>" : "</ol>");
+      state.listType = listType;
+      out.push(listType === "ul" ? "<ul>" : "<ol>");
+    }
+    out.push(`<li>${formatInlineMarkdown(content)}</li>`);
+  }
+
+  function consumeMarkdownLine(lines, i, state, out) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      flushBlockState(state, out);
+      return i + 1;
+    }
+    if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      flushBlockState(state, out);
+      const table = renderTableHtml(lines, i);
+      out.push(table.html);
+      return table.nextIndex;
+    }
+    const heading = renderHeadingHtml(trimmed);
+    if (heading) {
+      flushBlockState(state, out);
+      out.push(heading);
+      return i + 1;
+    }
+    if (/^>\s?/.test(trimmed)) {
+      if (state.listType) flushBlockState(state, out);
+      state.quoteLines.push(trimmed.replace(/^>\s?/, ""));
+      return i + 1;
+    }
+    if (/^[•\-*]\s+/.test(trimmed)) {
+      appendListItem(state, out, "ul", trimmed.replace(/^[•\-*]\s+/, ""));
+      return i + 1;
+    }
+    if (/^\d+\.\s+/.test(trimmed)) {
+      appendListItem(state, out, "ol", trimmed.replace(/^\d+\.\s+/, ""));
+      return i + 1;
+    }
+    flushBlockState(state, out);
+    out.push(`<p>${formatInlineMarkdown(trimmed)}</p>`);
+    return i + 1;
+  }
+
+  function markdownToEditorHtml(md) {
+    const lines = String(md || "").replace(/\r\n/g, "\n").split("\n");
+    const out = [];
+    const state = { listType: null, quoteLines: [] };
+    let i = 0;
+    while (i < lines.length) {
+      i = consumeMarkdownLine(lines, i, state, out);
+    }
+    flushBlockState(state, out);
+    return out.join("");
+  }
+
+  // --- Creator Center v3 Route & Context-Based DOM Helpers ---
+  const ROUTE_STEP1_RE = /^\/[^/]+\/my\/creator-center\/upload\/(?:new|[^/]+\/files)\/?$/;
+  const ROUTE_STEP2_RE = /^\/[^/]+\/my\/creator-center\/upload\/[^/]+\/info\/?$/;
+  const ROUTE_STEP3_RE = /^\/[^/]+\/my\/creator-center\/upload\/[^/]+\/profiles\/?$/;
+  const ROUTE_STEP4_RE = /^\/[^/]+\/my\/creator-center\/upload\/[^/]+\/publish\/?$/;
+  const ROUTE_MANAGE_RE = /^\/[^/]+\/my\/creator-center\/publish-manage\/?$/;
+  const ROUTE_DRAFT_ID_RE = /\/my\/creator-center\/upload\/([^/?#]+)/;
+
+  const BOM_DEFAULT_SPOOL_RE = /filament\s*with\s*spool/i;
+  const BOM_REFILL_RE = /refill/i;
+
+  function isOwnUi(el) {
+    return Boolean(el && el.closest && el.closest(`#${ROOT_ID}`));
+  }
+
+  function isVisible(el) {
+    if (!el || isOwnUi(el) || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+    if (Number(style.opacity) === 0) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  async function waitUntil(fn, opts = {}) {
+    const timeoutMs = opts.timeoutMs || 30000;
+    const intervalMs = opts.intervalMs || 250;
+    const label = opts.label || "Condition timed out";
+    const isAborted = typeof opts.isAborted === "function" ? opts.isAborted : null;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() <= deadline) {
+      if (isAborted && isAborted()) throw new Error("Aborted");
+      const val = fn();
+      if (val) return val;
+      await sleep(intervalMs);
+    }
+    if (opts.optional) return null;
+    throw new Error(label);
+  }
+
+  function getRouteStage(pathname) {
+    const path = String(pathname || window.location.pathname || "");
+    if (ROUTE_STEP1_RE.test(path)) return "step1_files";
+    if (ROUTE_STEP2_RE.test(path)) return "step2_info";
+    if (ROUTE_STEP3_RE.test(path)) return "step3_profiles";
+    if (ROUTE_STEP4_RE.test(path)) return "step4_publish";
+    if (ROUTE_MANAGE_RE.test(path)) return "publish_manage";
+    return "other";
+  }
+
+  function extractDraftIdFromUrl(url) {
+    const raw = String(url || window.location.href || "");
+    const match = ROUTE_DRAFT_ID_RE.exec(raw);
+    if (!match || match[1] === "new") return "";
+    return match[1];
+  }
+
+  function setNativeInputValue(el, val) {
+    if (!el) return false;
+    const text = String(val == null ? "" : val);
+    const proto = el.tagName === "TEXTAREA"
+      ? window.HTMLTextAreaElement.prototype
+      : window.HTMLInputElement.prototype;
+    const desc = Object.getOwnPropertyDescriptor(proto, "value");
+    if (desc && desc.set) {
+      desc.set.call(el, text);
+    } else {
+      el.value = text;
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  }
+
+  function injectFilesToInput(inputEl, files) {
+    if (!inputEl) throw new Error("File input not found");
+    const list = (Array.isArray(files) ? files : [files]).filter(Boolean);
+    if (!list.length) throw new Error("No files supplied for upload");
+    const dt = new DataTransfer();
+    for (const file of list) dt.items.add(file);
+    const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "files");
+    if (desc && desc.set) {
+      desc.set.call(inputEl, dt.files);
+    } else {
+      inputEl.files = dt.files;
+    }
+    inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+    return list.length;
+  }
+
+  function isDisabledEl(el) {
+    if (!el) return true;
+    return Boolean(el.disabled || el.getAttribute("aria-disabled") === "true");
+  }
+
+  function findButtonByText(regex, scope, opts = {}) {
+    const root = scope || document;
+    const nodes = root.querySelectorAll('button, [role="button"]');
+    for (const el of nodes) {
+      if (!isVisible(el)) continue;
+      if (opts.enabledOnly && isDisabledEl(el)) continue;
+      const label = (el.innerText || el.textContent || "").trim();
+      if (regex.test(label)) return el;
+    }
+    return null;
+  }
+
+  function findSmallestMatchingElement(textRe, scope, selector) {
+    const root = scope || document;
+    const sel = selector || "label, h1, h2, h3, h4, p, span, div";
+    let best = null;
+    let bestLen = Infinity;
+    for (const el of root.querySelectorAll(sel)) {
+      if (isOwnUi(el) || !isVisible(el)) continue;
+      const txt = (el.innerText || el.textContent || "").trim();
+      if (!txt || !textRe.test(txt)) continue;
+      if (txt.length < bestLen) {
+        best = el;
+        bestLen = txt.length;
       }
     }
-    const capped = finalList.slice(0, 50);
-    formik.setFieldValue("tags", capped, true);
-    return capped.length;
+    return best;
   }
 
-  function applyModelInfoToForm({ title, categoryId, applyCategory, descriptionText, enablePost, communityPost }) {
-    const formik = findFormik();
-    if (!formik) throw new Error("Form not ready.");
-    const updated = [];
-    if (title.trim()) {
-      formik.setFieldValue("title", title.trim().slice(0, 50), true);
-      updated.push("Model Name");
+  function findControlNearLabel(labelRe, controlSelector, scope, maxDepth = 6) {
+    const anchor = findSmallestMatchingElement(labelRe, scope);
+    if (!anchor) return null;
+    let node = anchor;
+    for (let depth = 0; depth < maxDepth && node && node !== document.body; depth++) {
+      const hits = node.querySelectorAll(controlSelector);
+      for (const hit of hits) {
+        if (!isOwnUi(hit)) return hit;
+      }
+      node = node.parentElement;
     }
-    if (applyCategory && categoryId && !isNaN(Number(categoryId))) {
-      formik.setFieldValue("categoryId", Number(categoryId), true);
-      updated.push(`Category (${categoryId})`);
-    }
-    if (descriptionText.trim()) {
-      const html = toEditorHtml(descriptionText);
-      formik.setFieldValue("summary", html, true);
-      const editors = findMountedCKEditors();
-      if (editors.summary) editors.summary.setData(html);
-      updated.push("Description");
-    }
-    if (enablePost && communityPost.trim()) {
-      formik.setFieldValue("postNeeded", true, true);
-      formik.setFieldValue("postContent", communityPost.trim().slice(0, 500), true);
-      updated.push("Community Post");
-    }
-    return updated;
+    return null;
   }
 
-  function applyProfileDescToForm(profileDescText) {
-    const formik = findFormik();
-    if (!formik) throw new Error("Form not ready.");
-    if (!profileDescText.trim()) throw new Error("Print Profile Description is empty.");
-    const html = toEditorHtml(profileDescText);
-    formik.setFieldValue("profileSummary", html, true);
-    const editors = findMountedCKEditors();
-    if (editors.profileSummary) {
-      editors.profileSummary.setData(html);
-      return "Updated Print Profile CKEditor + Formik!";
+  function findStep1FileInput() {
+    const bySection = findControlNearLabel(
+      /model files/i, 'input[type="file"]', document, 7
+    );
+    if (bySection) return bySection;
+    for (const input of document.querySelectorAll('input[type="file"]')) {
+      if (!isOwnUi(input)) return input;
     }
-    return "Saved to Formik profileSummary.";
+    return null;
   }
 
-  // --- UI ---
-  const STYLE_ID = "mw-mua-style";
-  const ROOT_ID = "mw-mua-root";
+  function findFileInputForSlot(labelRe, wantMultiple, usedSet) {
+    const anchor = findSmallestMatchingElement(labelRe, document);
+    if (!anchor) return null;
+    let node = anchor;
+    for (let depth = 0; depth < 4 && node && node !== document.body; depth++) {
+      const inputs = node.querySelectorAll('input[type="file"]');
+      for (const inp of inputs) {
+        if (isOwnUi(inp) || inp.classList.contains("ck-hidden")) continue;
+        if (usedSet.has(inp) || Boolean(inp.multiple) !== Boolean(wantMultiple)) continue;
+        usedSet.add(inp);
+        return inp;
+      }
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  function assignRemainingFileInputs(slots, usedSet) {
+    const all = [...document.querySelectorAll('input[type="file"]')].filter(
+      (inp) => !isOwnUi(inp) && !inp.classList.contains("ck-hidden") && !usedSet.has(inp)
+    );
+    const singles = all.filter((inp) => !inp.multiple);
+    const multis = all.filter((inp) => Boolean(inp.multiple));
+    if (!slots.cover4x3 && singles.length) slots.cover4x3 = singles.shift();
+    if (!slots.cover3x4 && singles.length) slots.cover3x4 = singles.shift();
+    if (!slots.video && singles.length) slots.video = singles.shift();
+    if (!slots.realPhotos && multis.length) slots.realPhotos = multis.shift();
+    if (!slots.modelImages && multis.length) slots.modelImages = multis.shift();
+    return slots;
+  }
+
+  function findStep2FileInputs() {
+    const used = new Set();
+    const slots = {
+      cover4x3: findFileInputForSlot(/Web\/App cover:\s*4:3/i, false, used),
+      cover3x4: findFileInputForSlot(/App prefers 3:4 cover/i, false, used),
+      video: findFileInputForSlot(/Model video/i, false, used),
+      realPhotos: findFileInputForSlot(/Real photos/i, true, used),
+      modelImages: findFileInputForSlot(/Model images/i, true, used)
+    };
+    return assignRemainingFileInputs(slots, used);
+  }
+
+  function findDrawerElement() {
+    const candidates = document.querySelectorAll(
+      '[role="dialog"], .MuiDrawer-paper, [class*="drawer" i], .semi-sidesheet, aside'
+    );
+    for (const el of candidates) {
+      if (!isVisible(el)) continue;
+      const txt = el.innerText || el.textContent || "";
+      if (/print profile name|profile images|profile description/i.test(txt)) return el;
+    }
+    return null;
+  }
+
+  function findDrawerFileInput(drawer) {
+    const scope = drawer || findDrawerElement();
+    if (!scope) return null;
+    const byLabel = findControlNearLabel(
+      /profile images|add/i, 'input[type="file"]', scope, 5
+    );
+    if (byLabel) return byLabel;
+    for (const input of scope.querySelectorAll('input[type="file"]')) {
+      if (!isOwnUi(input)) return input;
+    }
+    return null;
+  }
+
+  function findScopedCKEditor(scope) {
+    const root = scope || document;
+    const drawer = root === document ? findDrawerElement() : null;
+    const editables = root.querySelectorAll(".ck-editor__editable");
+    for (const el of editables) {
+      if (!isVisible(el)) continue;
+      if (drawer && drawer.contains(el)) continue;
+      if (el.ckeditorInstance && typeof el.ckeditorInstance.setData === "function") {
+        return el.ckeditorInstance;
+      }
+    }
+    return null;
+  }
+
+  function findDialogByText(textRe) {
+    const dialogs = document.querySelectorAll('[role="dialog"], .MuiModal-root, .semi-modal');
+    for (const el of dialogs) {
+      if (!isVisible(el)) continue;
+      const txt = el.innerText || el.textContent || "";
+      if (textRe.test(txt)) return el;
+    }
+    return null;
+  }
+
+  async function confirmCoverCropModal(timeoutMs = 8000, isAborted = null) {
+    const dialog = await waitUntil(
+      () => findDialogByText(/cover|crop/i),
+      { timeoutMs, intervalMs: 200, optional: true, isAborted }
+    );
+    if (!dialog) return false;
+    const submitBtn = await waitUntil(
+      () => findButtonByText(/^\s*submit\s*$/i, dialog, { enabledOnly: true }),
+      { timeoutMs: 4000, intervalMs: 150, label: "Crop modal Submit not ready", isAborted }
+    );
+    submitBtn.click();
+    await waitUntil(
+      () => !isVisible(dialog),
+      { timeoutMs: 8000, intervalMs: 200, optional: true, isAborted }
+    );
+    return true;
+  }
+
+  function findMatchingListboxOption(targetRe) {
+    const options = document.querySelectorAll('[role="listbox"] [role="option"]');
+    for (const opt of options) {
+      if (!isVisible(opt)) continue;
+      const txt = (opt.innerText || opt.textContent || "").trim();
+      if (txt && targetRe.test(txt)) return opt;
+    }
+    return null;
+  }
+
+  function escapeRegExp(str) {
+    return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  async function selectMuiCategory(category, isAborted = null) {
+    const cat = category && typeof category === "object" ? category : { name: String(category) };
+    const parent = String(cat.parent || "").trim();
+    const name = String(cat.name || "").trim();
+    const keyword = String(cat.searchKeyword || name || "").trim();
+    if (!keyword) throw new Error("Missing category name");
+    const input = await waitUntil(
+      () => findControlNearLabel(/\*?\s*category/i, "input", document, 6),
+      { timeoutMs: 10000, label: "Category input not found", isAborted }
+    );
+    input.click();
+    input.focus();
+    setNativeInputValue(input, keyword);
+    const bothRe = parent && name
+      ? new RegExp(`${escapeRegExp(parent)}[\\s\\S]*${escapeRegExp(name)}`, "i")
+      : null;
+    const exactRe = new RegExp(`^\\s*${escapeRegExp(name)}\\s*$`, "i");
+    const looseRe = new RegExp(escapeRegExp(name), "i");
+    const opt = await waitUntil(
+      () => (bothRe && findMatchingListboxOption(bothRe))
+        || findMatchingListboxOption(exactRe)
+        || findMatchingListboxOption(looseRe),
+      { timeoutMs: 6000, intervalMs: 200, label: `Category option not found: ${name}`, isAborted }
+    );
+    opt.click();
+    await sleep(250);
+    return true;
+  }
+
+  function getExistingTagTexts(scope) {
+    const root = scope || document;
+    const set = new Set();
+    for (const chip of root.querySelectorAll(".MuiChip-root")) {
+      if (!isVisible(chip)) continue;
+      const txt = (chip.innerText || chip.textContent || "").trim().toLowerCase();
+      if (txt) set.add(txt);
+    }
+    return set;
+  }
+
+  function dispatchEnterKey(el) {
+    for (const type of ["keydown", "keypress", "keyup"]) {
+      el.dispatchEvent(new KeyboardEvent(type, {
+        key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true
+      }));
+    }
+  }
+
+  async function injectSingleTag(input, tag, isAborted) {
+    input.focus();
+    setNativeInputValue(input, tag);
+    await sleep(200);
+    if (isAborted && isAborted()) throw new Error("Aborted");
+    const exactRe = new RegExp(`^\\s*${escapeRegExp(tag)}\\s*$`, "i");
+    const opt = findMatchingListboxOption(exactRe);
+    if (opt) {
+      opt.click();
+    } else {
+      dispatchEnterKey(input);
+    }
+    await sleep(220);
+  }
+
+  async function injectV3Tags(tags, logFn, isAborted = null) {
+    const list = dedupeStrings(Array.isArray(tags) ? tags : []).slice(0, MAX_V3_TAGS);
+    if (!list.length) return 0;
+    const input = await waitUntil(
+      () => findControlNearLabel(/\btags\b/i, "input", document, 6),
+      { timeoutMs: 10000, label: "Tags input not found", isAborted }
+    );
+    const existing = getExistingTagTexts(document);
+    let added = 0;
+    for (const tag of list) {
+      if (isAborted && isAborted()) throw new Error("Aborted");
+      if (existing.size + added >= MAX_V3_TAGS) break;
+      if (existing.has(tag.toLowerCase())) continue;
+      await injectSingleTag(input, tag, isAborted);
+      existing.add(tag.toLowerCase());
+      added += 1;
+      if (logFn) logFn(`Tag added (${existing.size}/${MAX_V3_TAGS}): ${tag}`);
+    }
+    return added;
+  }
+
+  function findCascaderSearchInput() {
+    const inputs = document.querySelectorAll(
+      'input.semi-input[placeholder*="filaments" i], .semi-cascader input.semi-input'
+    );
+    for (const el of inputs) {
+      if (isVisible(el)) return el;
+    }
+    return null;
+  }
+
+  function findMatchingCascaderOption(item) {
+    const codeRe = new RegExp(`\\b${escapeRegExp(item.code)}\\b`, "i");
+    const spoolRe = item.spoolRe || BOM_DEFAULT_SPOOL_RE;
+    const labels = document.querySelectorAll(".semi-cascader-option-label");
+    for (const lbl of labels) {
+      if (!isVisible(lbl)) continue;
+      const row = lbl.closest(".semi-cascader-option") || lbl.parentElement || lbl;
+      const txt = (row.innerText || row.textContent || "").trim();
+      if (!codeRe.test(txt)) continue;
+      if (BOM_REFILL_RE.test(txt)) continue;
+      if (!spoolRe.test(txt)) continue;
+      return row.querySelector('input[type="checkbox"], .semi-checkbox') || lbl;
+    }
+    return null;
+  }
+
+  function isElementChecked(target) {
+    if (!target) return false;
+    if (target.checked || target.getAttribute("aria-checked") === "true") return true;
+    return Boolean(target.querySelector && target.querySelector("input:checked"));
+  }
+
+  async function selectCascaderSku(item, isAborted) {
+    const searchInput = await waitUntil(
+      () => findCascaderSearchInput(),
+      { timeoutMs: 8000, label: "Filament cascader search input not found", isAborted }
+    );
+    searchInput.click();
+    searchInput.focus();
+    setNativeInputValue(searchInput, String(item.code || "").trim());
+    const target = await waitUntil(
+      () => findMatchingCascaderOption(item),
+      { timeoutMs: 6000, intervalMs: 200, optional: true, isAborted }
+    );
+    if (!target) return false;
+    if (!isElementChecked(target)) {
+      target.click();
+      await sleep(250);
+    }
+    return true;
+  }
+
+  function dedupeBomItems(bomList) {
+    const seen = new Set();
+    return (Array.isArray(bomList) ? bomList : []).filter((item) => {
+      const code = String(item && item.code ? item.code : "").trim();
+      if (!code || seen.has(code)) return false;
+      seen.add(code);
+      return true;
+    });
+  }
+
+  async function applyV3BomFilaments(bomList, logFn, isAborted = null) {
+    const unique = dedupeBomItems(bomList);
+    if (!unique.length) return 0;
+    const openBtn = await waitUntil(
+      () => findButtonByText(/add more filaments/i, document),
+      { timeoutMs: 10000, optional: true, isAborted }
+    );
+    if (!openBtn) {
+      if (logFn) logFn("BOM button 'Add more filaments' not found; skipping.");
+      return 0;
+    }
+    openBtn.click();
+    let matched = 0;
+    for (const item of unique) {
+      if (isAborted && isAborted()) throw new Error("Aborted");
+      const ok = await selectCascaderSku(item, isAborted);
+      if (ok) {
+        matched += 1;
+        if (logFn) logFn(`BOM selected: ${item.code} (${item.label || "spool"})`);
+      } else if (logFn) {
+        logFn(`BOM SKU not matched (Filament with spool): ${item.code}`);
+      }
+    }
+    const confirmBtn = findButtonByText(/^\s*confirm\s*$/i, document, { enabledOnly: true });
+    if (confirmBtn) {
+      confirmBtn.click();
+      await waitUntil(
+        () => !findCascaderSearchInput(),
+        { timeoutMs: 5000, intervalMs: 200, optional: true, isAborted }
+      );
+    }
+    await sleep(250);
+    return matched;
+  }
+
+  function findSwitchInputNearLabel(labelRe, scope) {
+    const root = scope || document;
+    const control = findControlNearLabel(
+      labelRe, 'input[type="checkbox"], [role="switch"]', root, 6
+    );
+    return control;
+  }
+
+  function toggleMuiSwitchByLabel(labelRe, wantChecked, scope) {
+    const sw = findSwitchInputNearLabel(labelRe, scope);
+    if (!sw) return false;
+    const isChecked = sw.getAttribute("role") === "switch"
+      ? sw.getAttribute("aria-checked") === "true"
+      : Boolean(sw.checked);
+    if (isChecked !== Boolean(wantChecked)) sw.click();
+    return true;
+  }
+
+  function selectRadioByLabel(labelRe, scope) {
+    const root = scope || document;
+    const wrappers = root.querySelectorAll(
+      'label, .MuiFormControlLabel-root, .semi-radio, [role="radio"]'
+    );
+    for (const el of wrappers) {
+      if (!isVisible(el)) continue;
+      const isRoleRadio = el.getAttribute("role") === "radio";
+      const input = el.querySelector('input[type="radio"]');
+      if (!isRoleRadio && !input) continue;
+      const txt = (el.innerText || el.textContent || "").trim();
+      if (!txt || !labelRe.test(txt)) continue;
+      if (input) {
+        if (!input.checked) input.click();
+      } else {
+        el.click();
+      }
+      return true;
+    }
+    return false;
+  }
+
+  // --- Creator Center v3 Four-Step Automation Engine ---
+  function guardAbort(ctx) {
+    if (ctx && typeof ctx.isAborted === "function" && ctx.isAborted()) {
+      throw new Error("Aborted");
+    }
+  }
+
+  function logStep(ctx, msg) {
+    if (ctx && typeof ctx.log === "function") ctx.log(msg);
+  }
+
+  function reportStatus(ctx, patch) {
+    if (ctx && typeof ctx.report === "function") return ctx.report(patch);
+    return null;
+  }
+
+  function buildStepResult(ctx) {
+    const url = window.location.href;
+    const draftId = extractDraftIdFromUrl(url) || (ctx && ctx.draftId) || "";
+    const finalAction = (ctx && ctx.finalAction) === "publish" ? "publish" : "draft";
+    return { draftId, url, finalAction };
+  }
+
+  function bodyContainsText(regex) {
+    const text = document.body ? (document.body.innerText || document.body.textContent || "") : "";
+    return regex.test(text);
+  }
+
+  async function clickNextAndWaitStage(targetStage, ctx, timeoutMs = 45000) {
+    guardAbort(ctx);
+    const nextBtn = await waitUntil(
+      () => findButtonByText(/^\s*next\s*$/i, document, { enabledOnly: true }),
+      { timeoutMs: 15000, label: "Next button not enabled", isAborted: ctx && ctx.isAborted }
+    );
+    nextBtn.click();
+    await waitUntil(
+      () => getRouteStage(window.location.pathname) === targetStage,
+      { timeoutMs, label: `Timed out waiting for ${targetStage}`, isAborted: ctx && ctx.isAborted }
+    );
+    await sleep(400);
+  }
+
+  async function runStep1Files(payload, ctx = {}) {
+    guardAbort(ctx);
+    const files = payload && payload.files ? payload.files : {};
+    if (bodyContainsText(/Sliced successfully/i) &&
+      findButtonByText(/^\s*next\s*$/i, document, { enabledOnly: true })) {
+      logStep(ctx, "Step 1/4: Already sliced; advancing to Model Information...");
+      await clickNextAndWaitStage("step2_info", ctx, 45000);
+      return buildStepResult(ctx);
+    }
+    if (!files.file3mf) throw new Error("Step 1 missing .3mf file");
+    await reportStatus(ctx, { status: "UPLOADING" });
+    logStep(ctx, "Step 1/4: Injecting .3mf file...");
+    const input = await waitUntil(
+      () => findStep1FileInput(),
+      { timeoutMs: 15000, label: "Step 1 file input not found", isAborted: ctx.isAborted }
+    );
+    injectFilesToInput(input, [files.file3mf]);
+    logStep(ctx, "Step 1/4: Waiting for 'Sliced successfully'...");
+    await waitUntil(
+      () => bodyContainsText(/Sliced successfully/i) &&
+        findButtonByText(/^\s*next\s*$/i, document, { enabledOnly: true }),
+      { timeoutMs: 180000, intervalMs: 500, label: "Slicing timed out", isAborted: ctx.isAborted }
+    );
+    await clickNextAndWaitStage("step2_info", ctx, 45000);
+    const res = buildStepResult(ctx);
+    logStep(ctx, `Step 1/4 complete (draftId=${res.draftId || "pending"}).`);
+    return res;
+  }
+
+  function countRealPhotosNearLabel() {
+    const anchor = findSmallestMatchingElement(/Real photos/i, document);
+    if (!anchor) return 0;
+    let node = anchor;
+    for (let d = 0; d < 6 && node && node !== document.body; d++) {
+      const txt = node.innerText || node.textContent || "";
+      const badge = /\b(\d+)\s*\/\s*\d+\b/.exec(txt);
+      if (badge) return Number(badge[1]);
+      const imgs = node.querySelectorAll("img").length;
+      if (imgs > 0) return imgs;
+      node = node.parentElement;
+    }
+    return 0;
+  }
+
+  async function uploadCoverSlot(inputEl, file, label, ctx) {
+    if (!file) return;
+    if (!inputEl) throw new Error(`Missing file input for ${label}`);
+    guardAbort(ctx);
+    logStep(ctx, `Step 2/4: Uploading ${label}...`);
+    injectFilesToInput(inputEl, [file]);
+    await confirmCoverCropModal(10000, ctx.isAborted);
+    await sleep(300);
+  }
+
+  async function uploadRealPhotosOrdered(inputEl, realMain, realOthers, ctx) {
+    const others = Array.isArray(realOthers) ? realOthers.filter(Boolean) : [];
+    if (!realMain && !others.length) return;
+    if (!inputEl) throw new Error("Missing Real photos file input");
+    if (realMain) {
+      guardAbort(ctx);
+      const before = countRealPhotosNearLabel();
+      logStep(ctx, "Step 2/4: Uploading main real photo (slot #1)...");
+      injectFilesToInput(inputEl, [realMain]);
+      await waitUntil(
+        () => countRealPhotosNearLabel() > before,
+        { timeoutMs: 25000, intervalMs: 300, optional: true, isAborted: ctx.isAborted }
+      );
+      await sleep(350);
+    }
+    if (others.length) {
+      guardAbort(ctx);
+      const expected = countRealPhotosNearLabel() + others.length;
+      logStep(ctx, `Step 2/4: Uploading ${others.length} additional real photos...`);
+      injectFilesToInput(inputEl, others);
+      await waitUntil(
+        () => countRealPhotosNearLabel() >= expected,
+        { timeoutMs: 45000, intervalMs: 400, optional: true, isAborted: ctx.isAborted }
+      );
+      await sleep(350);
+    }
+  }
+
+  async function resolveTagObject(tagObj, ctx) {
+    const plan = buildDoorbellTagPlan(tagObj);
+    try {
+      const verified = await verifyTags(plan, (done, total) => {
+        logStep(ctx, `Verifying tags (${done}/${total})...`);
+      });
+      if (verified && Array.isArray(verified.recommended)) {
+        return verified.recommended.slice(0, MAX_V3_TAGS);
+      }
+    } catch {}
+    return (plan.fallback || []).slice(0, MAX_V3_TAGS);
+  }
+
+  async function resolveV3TagList(payload, ctx) {
+    const raw = payload && payload.tags;
+    if (Array.isArray(raw)) return raw.slice(0, MAX_V3_TAGS);
+    if (!raw || typeof raw !== "object") return [];
+    if (raw.tier_doorbell || raw.tier_theme || raw.tier_design) {
+      return resolveTagObject(raw, ctx);
+    }
+    if (raw.tierPrimary || raw.tierSecondary || raw.tierTertiary) {
+      return resolveTagObject({
+        tier_doorbell: raw.tierPrimary || [],
+        tier_theme: raw.tierSecondary || [],
+        tier_design: raw.tierTertiary || [],
+        fallback_top_10: raw.fallback || []
+      }, ctx);
+    }
+    return dedupeStrings(raw.fallback || raw.fallback_top_10 || []).slice(0, MAX_V3_TAGS);
+  }
+
+  async function runStep2Info(payload, ctx = {}) {
+    guardAbort(ctx);
+    const files = payload && payload.files ? payload.files : {};
+    const inputs = await waitUntil(
+      () => {
+        const found = findStep2FileInputs();
+        return found.cover4x3 || found.cover3x4 || found.realPhotos ? found : null;
+      },
+      { timeoutMs: 15000, label: "Step 2 file inputs not found", isAborted: ctx.isAborted }
+    );
+    await uploadCoverSlot(inputs.cover4x3, files.cover1, "Web/App cover: 4:3", ctx);
+    await uploadCoverSlot(inputs.cover3x4, files.cover2, "App prefers 3:4 cover", ctx);
+    if (files.video && inputs.video) {
+      logStep(ctx, "Step 2/4: Uploading model video...");
+      injectFilesToInput(inputs.video, [files.video]);
+      await sleep(500);
+    }
+    await uploadRealPhotosOrdered(inputs.realPhotos, files.realMain, files.realOthers, ctx);
+    const title = String(payload.title || "").trim().slice(0, MAX_TITLE_LEN);
+    if (title) {
+      const titleInput = findControlNearLabel(/\*?\s*model name/i, "input", document, 5);
+      if (titleInput) setNativeInputValue(titleInput, title);
+    }
+    if (payload.category) await selectMuiCategory(payload.category, ctx.isAborted);
+    if (payload.descriptionHtml) {
+      const editor = await waitUntil(
+        () => findScopedCKEditor(document),
+        { timeoutMs: 8000, optional: true, isAborted: ctx.isAborted }
+      );
+      if (editor) editor.setData(payload.descriptionHtml);
+    }
+    const tags = await resolveV3TagList(payload, ctx);
+    await injectV3Tags(tags, (m) => logStep(ctx, m), ctx.isAborted);
+    await clickNextAndWaitStage("step3_profiles", ctx, 45000);
+    return buildStepResult(ctx);
+  }
+
+  async function fillProfileDrawerImages(drawer, files, ctx) {
+    const removeBtn = findButtonByText(/^\s*remove\s*$/i, drawer);
+    if (removeBtn) {
+      const beforeRem = drawer.querySelectorAll("img").length;
+      logStep(ctx, "Step 3/4: Removing default drawer Cover image...");
+      removeBtn.click();
+      await waitUntil(
+        () => drawer.querySelectorAll("img").length < beforeRem,
+        { timeoutMs: 5000, intervalMs: 200, optional: true, isAborted: ctx.isAborted }
+      );
+      await sleep(250);
+    }
+    const others = Array.isArray(files.realOthers) ? files.realOthers.filter(Boolean) : [];
+    if (!files.realMain && !others.length) return;
+    const drawerInput = findDrawerFileInput(drawer);
+    if (!drawerInput) throw new Error("Drawer profile images file input not found");
+    if (files.realMain) {
+      const beforeMain = drawer.querySelectorAll("img").length;
+      logStep(ctx, "Step 3/4: Uploading main profile image...");
+      injectFilesToInput(drawerInput, [files.realMain]);
+      await waitUntil(
+        () => drawer.querySelectorAll("img").length > beforeMain,
+        { timeoutMs: 25000, intervalMs: 300, optional: true, isAborted: ctx.isAborted }
+      );
+      await sleep(300);
+    }
+    if (others.length) {
+      const beforeOthers = drawer.querySelectorAll("img").length;
+      logStep(ctx, `Step 3/4: Uploading ${others.length} extra profile image(s)...`);
+      injectFilesToInput(drawerInput, others);
+      await sleep(500);
+      await waitUntil(
+        () => drawer.querySelectorAll("img").length >= beforeOthers + others.length,
+        { timeoutMs: 45000, intervalMs: 350, optional: true, isAborted: ctx.isAborted }
+      );
+    }
+    await waitUntil(
+      () => findButtonByText(/^\s*save\s*$/i, drawer, { enabledOnly: true }),
+      {
+        timeoutMs: 60000, intervalMs: 350,
+        label: "Drawer Save not re-enabled", isAborted: ctx.isAborted
+      }
+    );
+  }
+
+  async function runStep3Profiles(payload, ctx = {}) {
+    guardAbort(ctx);
+    const files = payload && payload.files ? payload.files : {};
+    const editBtn = await waitUntil(
+      () => findButtonByText(/^\s*edit\s*$/i, document, { enabledOnly: true }),
+      { timeoutMs: 15000, label: "Profile Edit button not found", isAborted: ctx.isAborted }
+    );
+    editBtn.click();
+    const drawer = await waitUntil(
+      () => findDrawerElement(),
+      { timeoutMs: 10000, label: "Print profile drawer did not open", isAborted: ctx.isAborted }
+    );
+    const profileName = String(payload.profileName || "").trim().slice(0, MAX_PROFILE_NAME_LEN);
+    if (profileName) {
+      const nameInput = findControlNearLabel(/\*?\s*print profile name/i, "input", drawer, 5);
+      if (nameInput) setNativeInputValue(nameInput, profileName);
+    }
+    await fillProfileDrawerImages(drawer, files, ctx);
+    if (payload.profileDescriptionHtml) {
+      const editor = findScopedCKEditor(drawer);
+      if (editor) editor.setData(payload.profileDescriptionHtml);
+    }
+    const saveBtn = await waitUntil(
+      () => findButtonByText(/^\s*save\s*$/i, drawer, { enabledOnly: true }),
+      { timeoutMs: 15000, label: "Drawer Save button not enabled", isAborted: ctx.isAborted }
+    );
+    saveBtn.click();
+    await waitUntil(
+      () => !findDrawerElement(),
+      {
+        timeoutMs: 15000, intervalMs: 250,
+        label: "Profile drawer did not close", isAborted: ctx.isAborted
+      }
+    );
+    await applyV3BomFilaments(payload.bomFilaments || [], (m) => logStep(ctx, m), ctx.isAborted);
+    await clickNextAndWaitStage("step4_publish", ctx, 45000);
+    return buildStepResult(ctx);
+  }
+
+  async function applyExclusiveProgram(pub, ctx) {
+    const mode = pub.exclusiveProgram || "none";
+    if (mode !== "full_exclusive" && mode !== "14d_exclusive") return;
+    guardAbort(ctx);
+    toggleMuiSwitchByLabel(/Join the Exclusive Model Program/i, true, document);
+    const termsModal = await waitUntil(
+      () => findDialogByText(/Check Terms before Joining/i),
+      { timeoutMs: 4000, intervalMs: 200, optional: true, isAborted: ctx.isAborted }
+    );
+    if (termsModal) {
+      const agreeBtn = findButtonByText(/Agree & Join/i, termsModal, { enabledOnly: true });
+      if (agreeBtn) agreeBtn.click();
+      await waitUntil(
+        () => !isVisible(termsModal),
+        { timeoutMs: 6000, intervalMs: 200, optional: true, isAborted: ctx.isAborted }
+      );
+    }
+    const radioRe = mode === "14d_exclusive"
+      ? /^14-Day Exclusive First Release/i
+      : /^Exclusive model\b/i;
+    selectRadioByLabel(radioRe, document);
+    await sleep(200);
+  }
+
+  async function applyCommunityAndSchedule(pub, ctx) {
+    if (pub.linkCommunityPost && pub.communityPost) {
+      toggleMuiSwitchByLabel(/Link a community post/i, true, document);
+      const area = await waitUntil(
+        () => findControlNearLabel(/Link a community post/i, "textarea", document, 6),
+        { timeoutMs: 5000, intervalMs: 200, optional: true, isAborted: ctx.isAborted }
+      );
+      if (area) setNativeInputValue(area, String(pub.communityPost).slice(0, MAX_POST_LEN));
+    }
+    if (pub.publishTime === "schedule" && pub.scheduledAt) {
+      selectRadioByLabel(/^Schedule publish/i, document);
+      const dtInput = await waitUntil(
+        () => findControlNearLabel(
+          /Schedule publish/i, 'input[type="datetime-local"]', document, 6
+        ) || document.querySelector('input[type="datetime-local"]'),
+        { timeoutMs: 4000, intervalMs: 200, optional: true, isAborted: ctx.isAborted }
+      );
+      if (dtInput) setNativeInputValue(dtInput, pub.scheduledAt);
+    } else {
+      selectRadioByLabel(/^Publish now/i, document);
+    }
+  }
+
+  async function executeFinalPublishAction(action, ctx) {
+    guardAbort(ctx);
+    if (action === "publish") {
+      const pubBtn = await waitUntil(
+        () => findButtonByText(/^\s*publish\s*$/i, document, { enabledOnly: true }),
+        { timeoutMs: 15000, label: "Publish button not enabled", isAborted: ctx.isAborted }
+      );
+      pubBtn.click();
+      await waitUntil(
+        () => getRouteStage(window.location.pathname) !== "step4_publish" ||
+          bodyContainsText(/published|submitted|under review/i),
+        { timeoutMs: 45000, intervalMs: 350, label: "Publish confirmation timed out",
+          isAborted: ctx.isAborted }
+      );
+      return;
+    }
+    const saveBtn = await waitUntil(
+      () => findButtonByText(/^\s*save(\s+draft)?\s*$/i, document, { enabledOnly: true }),
+      { timeoutMs: 15000, label: "Save button not enabled", isAborted: ctx.isAborted }
+    );
+    saveBtn.click();
+    await waitUntil(
+      () => bodyContainsText(/Saved successfully/i),
+      { timeoutMs: 45000, intervalMs: 300, label: "Save confirmation timed out",
+        isAborted: ctx.isAborted }
+    );
+  }
+
+  async function runStep4Publish(payload, ctx = {}) {
+    guardAbort(ctx);
+    const pub = payload && payload.publishSettings ? payload.publishSettings : {};
+    const finalAction = ctx.finalAction === "publish" ? "publish" : "draft";
+    if (pub.uploadSource) {
+      selectRadioByLabel(new RegExp(`^${escapeRegExp(pub.uploadSource)}\\b`, "i"), document);
+    }
+    if (pub.visibility) {
+      selectRadioByLabel(new RegExp(`^${escapeRegExp(pub.visibility)}\\b`, "i"), document);
+    }
+    await applyExclusiveProgram(pub, ctx);
+    await applyCommunityAndSchedule(pub, ctx);
+    await sleep(250);
+    logStep(ctx, `Step 4/4: Executing '${finalAction}'...`);
+    await executeFinalPublishAction(finalAction, ctx);
+    const res = buildStepResult(ctx);
+    logStep(ctx, `Step 4/4 complete (${finalAction}).`);
+    return res;
+  }
+
+  // --- Studio Publish Bridge Client (http://127.0.0.1:8010/api/mw/*) ---
+  const MW_URL_PREFIX = "https://makerworld.com/";
+  const MUA_CLIENT_VERSION = "4.0.0";
+
+  function buildStudioUrl(path) {
+    const raw = String(path || "");
+    if (/^https?:\/\//i.test(raw)) return raw;
+    return STUDIO_BASE + (raw.startsWith("/") ? raw : `/${raw}`);
+  }
+
+  function parseStudioJson(rawText) {
+    if (!rawText) return null;
+    try {
+      return JSON.parse(rawText);
+    } catch {
+      return null;
+    }
+  }
+
+  function handleStudioResponse(res, respType, resolve, reject) {
+    if (res.status === 204) {
+      resolve(null);
+      return;
+    }
+    if (res.status >= 200 && res.status < 300) {
+      resolve(
+        respType === "blob" || respType === "text"
+          ? res.response
+          : parseStudioJson(res.responseText)
+      );
+      return;
+    }
+    const parsed = respType === "blob" ? null : parseStudioJson(res.responseText);
+    const msg = (parsed && parsed.error) || `Studio HTTP ${res.status}`;
+    reject(new Error(msg));
+  }
+
+  function studioFetch(method, path, opts = {}) {
+    const respType = opts.responseType || "json";
+    const headers = { ...(opts.headers || {}), "X-MUA-Version": MUA_CLIENT_VERSION };
+    let data = undefined;
+    if (opts.json !== undefined) {
+      headers["Content-Type"] = "application/json";
+      data = JSON.stringify(opts.json);
+    }
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest !== "function") {
+        reject(new Error("GM_xmlhttpRequest unavailable"));
+        return;
+      }
+      GM_xmlhttpRequest({
+        method,
+        url: buildStudioUrl(path),
+        headers,
+        data,
+        responseType: respType === "blob" ? "blob" : "text",
+        timeout: opts.timeout || (respType === "blob" ? 60000 : 30000),
+        onload: (res) => handleStudioResponse(res, respType, resolve, reject),
+        onerror: () => reject(new Error("Studio bridge unreachable")),
+        ontimeout: () => reject(new Error("Studio bridge timed out"))
+      });
+    });
+  }
+
+  function fetchStudioStatus() {
+    return studioFetch("GET", "/api/mw/status?ping=1");
+  }
+
+  function fetchStudioQueue() {
+    return studioFetch("GET", "/api/mw/queue");
+  }
+
+  function fetchStudioBundle(slug) {
+    return studioFetch("GET", `/api/mw/bundle/${encodeURIComponent(String(slug || ""))}`);
+  }
+
+  function sanitizeMwUrl(rawUrl) {
+    const val = String(rawUrl || "").trim();
+    if (!val) return "";
+    return val.startsWith(MW_URL_PREFIX) ? val.slice(0, 500) : "";
+  }
+
+  async function reportStudioMwStatus(slug, body = {}) {
+    if (!slug) return null;
+    const payload = { status: body.status };
+    if (body.draft_id !== undefined && body.draft_id !== null) {
+      payload.draft_id = String(body.draft_id).trim();
+    }
+    if (body.url !== undefined) {
+      payload.url = sanitizeMwUrl(body.url);
+    }
+    if (body.error !== undefined && body.error !== null) {
+      payload.error = String(body.error).slice(0, 360);
+    }
+    try {
+      const path = `/api/mw/${encodeURIComponent(String(slug))}/status`;
+      return await studioFetch("POST", path, { json: payload });
+    } catch {
+      return null;
+    }
+  }
+
+  function guessMimeType(filename) {
+    const low = String(filename || "").toLowerCase();
+    if (low.endsWith(".3mf")) return "application/octet-stream";
+    if (low.endsWith(".png")) return "image/png";
+    if (low.endsWith(".webp")) return "image/webp";
+    if (low.endsWith(".mp4")) return "video/mp4";
+    if (low.endsWith(".mov")) return "video/quicktime";
+    return "image/jpeg";
+  }
+
+  async function downloadAssetAsFile(url, filename) {
+    const blob = await studioFetch("GET", url, { responseType: "blob", timeout: 60000 });
+    const mime = (blob && blob.type) || guessMimeType(filename);
+    return new File([blob], filename, { type: mime });
+  }
+
+  function normalizeBomFromListing(rawBom) {
+    if (!Array.isArray(rawBom)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of rawBom) {
+      if (!item || typeof item !== "object") continue;
+      const code = String(item.sku || item.code || "").trim();
+      if (!code || seen.has(code)) continue;
+      seen.add(code);
+      out.push({
+        code,
+        label: String(item.name || item.label || "").trim(),
+        series: String(item.series || "PLA Matte").trim(),
+        variant: String(item.variant || "Filament with spool / 1kg").trim(),
+        spoolRe: /filament\s*with\s*spool/i
+      });
+    }
+    return out;
+  }
+
+  function normalizeListingCategory(rawCat) {
+    const cat = rawCat && typeof rawCat === "object" ? rawCat : {};
+    const name = String(cat.name || "Decor").trim();
+    return {
+      parent: String(cat.parent || "Household").trim(),
+      name,
+      searchKeyword: String(cat.search_keyword || name || "Decor").trim(),
+      legacyId: 0
+    };
+  }
+
+  function normalizeListingPublish(listing) {
+    const pub = listing.publish_settings && typeof listing.publish_settings === "object"
+      ? listing.publish_settings
+      : {};
+    return {
+      uploadSource: String(pub.upload_source || "Original").trim(),
+      visibility: String(pub.visibility || "Public").trim(),
+      exclusiveProgram: String(pub.exclusive_program || "full_exclusive").trim(),
+      linkCommunityPost: pub.link_community_post !== false,
+      communityPost: String(listing.community_post || "").trim().slice(0, MAX_POST_LEN),
+      publishTime: String(pub.publish_time || "now").trim(),
+      scheduledAt: pub.scheduled_at || null
+    };
+  }
+
+  function buildPayloadFromListing(listing, files, source, slug) {
+    const safe = listing && typeof listing === "object" ? listing : {};
+    const rawTags = safe.tags && typeof safe.tags === "object" ? safe.tags : {};
+    const defaultProfile = "0.20mm 4-Color AMS Support-Free";
+    return {
+      source: source || "studio",
+      slug: String(slug || safe.design_slug || "").trim(),
+      files: files || {
+        file3mf: null, cover1: null, cover2: null, video: null, realMain: null, realOthers: []
+      },
+      title: String(safe.title || slug || "").trim().slice(0, MAX_TITLE_LEN),
+      category: normalizeListingCategory(safe.category),
+      descriptionHtml: markdownToEditorHtml(String(safe.description_markdown || "")),
+      tags: { ...rawTags, maxTags: MAX_V3_TAGS },
+      profileName: String(safe.profile_name || defaultProfile)
+        .trim()
+        .slice(0, MAX_PROFILE_NAME_LEN),
+      profileDescriptionHtml: markdownToEditorHtml(
+        String(safe.profile_description_markdown || "")
+      ),
+      bomFilaments: normalizeBomFromListing(safe.bom_filaments),
+      publishSettings: normalizeListingPublish(safe)
+    };
+  }
+
+  async function downloadRealAssets(realList) {
+    const out = [];
+    for (const item of Array.isArray(realList) ? realList : []) {
+      if (!item || !item.url || !item.filename) continue;
+      out.push(await downloadAssetAsFile(item.url, item.filename));
+    }
+    return out;
+  }
+
+  async function fetchStudioPayload(slug, opts = {}) {
+    const stage = String(opts.stage || "step1_files");
+    const bundle = await fetchStudioBundle(slug);
+    const assets = bundle && bundle.assets ? bundle.assets : {};
+    const files = {
+      file3mf: null, cover1: null, cover2: null, video: null, realMain: null, realOthers: []
+    };
+    const need3mf = stage === "step1_files" || stage === "other" || stage === "publish_manage";
+    const needImages = need3mf || stage === "step2_info" || stage === "step3_profiles";
+    const needCovers = need3mf || stage === "step2_info";
+    if (need3mf && assets.three_mf && assets.three_mf.url) {
+      files.file3mf = await downloadAssetAsFile(assets.three_mf.url, assets.three_mf.filename);
+    }
+    if (needCovers && assets.cover_1 && assets.cover_1.url) {
+      files.cover1 = await downloadAssetAsFile(assets.cover_1.url, assets.cover_1.filename);
+    }
+    if (needCovers && assets.cover_2 && assets.cover_2.url) {
+      files.cover2 = await downloadAssetAsFile(assets.cover_2.url, assets.cover_2.filename);
+    }
+    if (needImages && Array.isArray(assets.real_photos) && assets.real_photos.length) {
+      const reals = await downloadRealAssets(assets.real_photos);
+      files.realMain = reals[0] || null;
+      files.realOthers = reals.slice(1);
+    }
+    return buildPayloadFromListing(bundle.listing, files, "studio", bundle.slug || slug);
+  }
+
+  // --- Local Upload/ Folder Scanner (Doorbell listing.json & Pet Memorial Urn .3mf) ---
+  const FOLDER_IMG_RE = /\.(jpe?g|png|webp|jfif)$/i;
+  const FOLDER_VID_RE = /\.(mp4|mov)$/i;
+  const FOLDER_REAL_DIR_RE =
+    /^(real[\s_-]*(photos?|pictures?|pics?|images?)|photos?|pictures?)$/i;
+
+  function naturalNameCompare(a, b) {
+    return String(a || "").localeCompare(String(b || ""), undefined, {
+      numeric: true, sensitivity: "base"
+    });
+  }
+
+  function shuffleFiles(arr) {
+    const out = [...arr];
+    for (let i = out.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = out[i];
+      out[i] = out[j];
+      out[j] = tmp;
+    }
+    return out;
+  }
+
+  async function ensureDirPermission(dirHandle, allowPrompt) {
+    if (!dirHandle || typeof dirHandle.queryPermission !== "function") return;
+    let perm = await dirHandle.queryPermission({ mode: "read" });
+    if (perm !== "granted" && allowPrompt && typeof dirHandle.requestPermission === "function") {
+      perm = await dirHandle.requestPermission({ mode: "read" });
+    }
+    if (perm !== "granted") throw new Error("PERMISSION_REQUIRED");
+  }
+
+  async function readListingJsonFromFile(file) {
+    try {
+      const parsed = JSON.parse(await file.text());
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function collectRealFolderFiles(subHandle, useNaturalOrder) {
+    const all = [];
+    for await (const [name, handle] of subHandle.entries()) {
+      if (handle.kind === "file" && FOLDER_IMG_RE.test(name)) {
+        all.push(await handle.getFile());
+      }
+    }
+    const ordered = useNaturalOrder
+      ? all.sort((a, b) => naturalNameCompare(a.name, b.name))
+      : all;
+    const mainIdx = ordered.findIndex((f) => /^main\./i.test(f.name));
+    if (mainIdx >= 0) {
+      const [mainFile] = ordered.splice(mainIdx, 1);
+      return {
+        realMain: mainFile,
+        realOthers: useNaturalOrder ? ordered : shuffleFiles(ordered)
+      };
+    }
+    if (useNaturalOrder && ordered.length) {
+      return { realMain: ordered[0], realOthers: ordered.slice(1) };
+    }
+    const shuffled = shuffleFiles(ordered);
+    return { realMain: shuffled[0] || null, realOthers: shuffled.slice(1) };
+  }
+
+  async function scanUploadDirectory(dirHandle, allowPrompt = false) {
+    if (!dirHandle) throw new Error("No Upload folder linked.");
+    await ensureDirPermission(dirHandle, allowPrompt);
+    const out = {
+      dirName: dirHandle.name || "",
+      file3mf: null,
+      cover1: null,
+      cover2: null,
+      video: null,
+      listing: null,
+      realMain: null,
+      realOthers: []
+    };
+    let realDirHandle = null;
+    for await (const [name, handle] of dirHandle.entries()) {
+      if (handle.kind === "directory" && FOLDER_REAL_DIR_RE.test(name)) {
+        if (!realDirHandle) realDirHandle = handle;
+        continue;
+      }
+      if (handle.kind !== "file") continue;
+      if (/\.3mf$/i.test(name) && !out.file3mf) out.file3mf = await handle.getFile();
+      else if (/^listing\.json$/i.test(name)) {
+        out.listing = await readListingJsonFromFile(await handle.getFile());
+      } else if (/^cover[\s_-]*1\./i.test(name) && FOLDER_IMG_RE.test(name) && !out.cover1) {
+        out.cover1 = await handle.getFile();
+      } else if (/^cover[\s_-]*2\./i.test(name) && FOLDER_IMG_RE.test(name) && !out.cover2) {
+        out.cover2 = await handle.getFile();
+      } else if (FOLDER_VID_RE.test(name) && !out.video) {
+        out.video = await handle.getFile();
+      }
+    }
+    if (realDirHandle) {
+      const reals = await collectRealFolderFiles(realDirHandle, Boolean(out.listing));
+      out.realMain = reals.realMain;
+      out.realOthers = reals.realOthers;
+    }
+    return out;
+  }
+
+  function mergeUrnMetaIntoBrief(brief, meta) {
+    const merged = { ...(brief || {}) };
+    if (!meta) return merged;
+    const keys = [
+      "breed", "species", "capacity", "petWeight", "sampleName",
+      "releaseNum", "aliases", "sculptHighlights", "extraFineHours", "standardHours"
+    ];
+    for (const k of keys) {
+      if (meta[k]) merged[k] = meta[k];
+    }
+    return merged;
+  }
+
+  function buildUrnTags(tagPlan) {
+    return {
+      maxTags: MAX_V3_TAGS,
+      tierPrimary: tagPlan.candidates.filter((c) => c.tier === "breed").map((c) => c.term),
+      tierSecondary: tagPlan.candidates.filter((c) => c.tier === "core").map((c) => c.term),
+      tierTertiary: tagPlan.candidates.filter((c) => c.tier === "extra").map((c) => c.term),
+      fallback: tagPlan.candidates.slice(0, MAX_V3_TAGS).map((c) => c.term)
+    };
+  }
+
+  function buildUrnPayloadFromFolder(scanned, brief, catalog) {
+    const meta = scanned.file3mf ? parse3mfMetadata(scanned.file3mf.name, catalog) : null;
+    const merged = mergeUrnMetaIntoBrief(brief, meta);
+    const copy = merged.mode === "general"
+      ? generateGeneralWriteups(merged)
+      : generateUrnWriteups(merged);
+    const rawBom = merged.includeBom !== false ? DEFAULT_BOM_FILAMENTS : [];
+    return {
+      source: "folder_urn",
+      slug: (meta && meta.breed ? meta.breed : scanned.dirName || "urn")
+        .toLowerCase().replace(/[^a-z0-9_-]+/g, "_"),
+      files: {
+        file3mf: scanned.file3mf || null, cover1: scanned.cover1 || null,
+        cover2: scanned.cover2 || null, video: scanned.video || null,
+        realMain: scanned.realMain || null,
+        realOthers: Array.isArray(scanned.realOthers) ? scanned.realOthers : []
+      },
+      title: String(copy.title || "").trim().slice(0, MAX_TITLE_LEN),
+      category: { parent: "", name: "Pets", searchKeyword: "Pets", legacyId: 405 },
+      descriptionHtml: markdownToEditorHtml(String(copy.description || "")),
+      tags: buildUrnTags(buildTagPlan(merged)),
+      profileName: String(merged.profileName || "0.20mm Standard")
+        .trim().slice(0, MAX_PROFILE_NAME_LEN),
+      profileDescriptionHtml: markdownToEditorHtml(String(copy.profileDescription || "")),
+      bomFilaments: rawBom.map((b) => ({
+        code: b.code, label: b.label, series: "PLA Matte",
+        variant: "Filament with spool / 1kg", spoolRe: b.spoolRe
+      })),
+      publishSettings: {
+        uploadSource: "Original", visibility: "Public", exclusiveProgram: "none",
+        linkCommunityPost: Boolean(copy.communityPost),
+        communityPost: String(copy.communityPost || "").slice(0, MAX_POST_LEN),
+        publishTime: "now", scheduledAt: null
+      }
+    };
+  }
+
+  function buildPayloadFromFolder(scanned, brief, catalog) {
+    if (!scanned || typeof scanned !== "object") throw new Error("Invalid folder scan result");
+    if (scanned.listing && typeof scanned.listing === "object") {
+      const files = {
+        file3mf: scanned.file3mf || null,
+        cover1: scanned.cover1 || null,
+        cover2: scanned.cover2 || null,
+        video: scanned.video || null,
+        realMain: scanned.realMain || null,
+        realOthers: Array.isArray(scanned.realOthers) ? scanned.realOthers : []
+      };
+      const slug = scanned.listing.design_slug || scanned.dirName || "folder_model";
+      return buildPayloadFromListing(scanned.listing, files, "folder_listing", slug);
+    }
+    return buildUrnPayloadFromFolder(scanned, brief, catalog);
+  }
+
+  // --- Persistent Cross-Step Pipeline Runner (Studio Bridge & Local Folder) ---
+  let pipelineRunning = false;
+  let pipelineAborted = false;
+  let cachedPayload = null;
+  let cachedSlug = "";
+
+  function loadPipeline() {
+    const raw = gmGet(STORE_KEYS.pipeline, "");
+    if (!raw) return null;
+    if (typeof raw === "object") return raw;
+    try {
+      const parsed = JSON.parse(String(raw));
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function savePipeline(state) {
+    if (!state) {
+      gmSet(STORE_KEYS.pipeline, "");
+      return;
+    }
+    gmSet(STORE_KEYS.pipeline, JSON.stringify(state));
+  }
+
+  function clearPipeline() {
+    cachedPayload = null;
+    cachedSlug = "";
+    savePipeline(null);
+  }
+
+  function isPipelineRunning() {
+    return pipelineRunning;
+  }
+
+  function stopPipeline(logFn) {
+    pipelineAborted = true;
+    const cur = loadPipeline();
+    if (cur) {
+      savePipeline({ ...cur, active: false, autoDrain: false });
+    }
+    if (logFn) logFn("Pipeline stopped.");
+  }
+
+  function getStoredFinalAction() {
+    return gmGet(STORE_KEYS.finalAction, "draft") === "publish" ? "publish" : "draft";
+  }
+
+  function makeStepCtx(state, logFn) {
+    return {
+      draftId: state.draftId || "",
+      finalAction: state.finalAction === "publish" ? "publish" : "draft",
+      log: logFn,
+      isAborted: () => pipelineAborted,
+      report: (patch) => {
+        if (state.source !== "studio" || !state.slug) return null;
+        return reportStudioMwStatus(state.slug, patch);
+      }
+    };
+  }
+
+  async function resolveActivePayload(state, stage, logFn) {
+    if (cachedPayload && cachedSlug === state.slug && cachedPayload.source === state.source) {
+      return cachedPayload;
+    }
+    if (state.source === "studio") {
+      if (logFn) logFn(`Fetching Studio bundle for '${state.slug}' (${stage})...`);
+      const payload = await fetchStudioPayload(state.slug, { stage });
+      cachedPayload = payload;
+      cachedSlug = state.slug;
+      return payload;
+    }
+    const handle = await loadDirHandle();
+    if (!handle) throw new Error("No Upload folder linked.");
+    const scanned = await scanUploadDirectory(handle, false);
+    const payload = buildPayloadFromFolder(scanned, loadBrief(), loadCatalog());
+    cachedPayload = payload;
+    cachedSlug = state.slug || payload.slug;
+    return payload;
+  }
+
+  async function runStepsSequentially(state, payload, logFn) {
+    let stage = getRouteStage();
+    const ctx = makeStepCtx(state, logFn);
+    if (stage === "step1_files") {
+      const r1 = await runStep1Files(payload, ctx);
+      state = { ...state, draftId: r1.draftId || state.draftId, draftUrl: r1.url };
+      savePipeline(state);
+      stage = getRouteStage();
+    }
+    if (stage === "step2_info") {
+      const r2 = await runStep2Info(payload, makeStepCtx(state, logFn));
+      state = { ...state, draftId: r2.draftId || state.draftId, draftUrl: r2.url };
+      savePipeline(state);
+      stage = getRouteStage();
+    }
+    if (stage === "step3_profiles") {
+      const r3 = await runStep3Profiles(payload, makeStepCtx(state, logFn));
+      state = { ...state, draftId: r3.draftId || state.draftId, draftUrl: r3.url };
+      savePipeline(state);
+      stage = getRouteStage();
+    }
+    if (stage === "step4_publish") {
+      const r4 = await runStep4Publish(payload, makeStepCtx(state, logFn));
+      return { state, result: r4 };
+    }
+    throw new Error(`Unexpected Creator Center route stage: ${stage}`);
+  }
+
+  async function finalizeCompletedUpload(state, result, logFn) {
+    const finalStatus = result.finalAction === "publish" ? "PUBLISHED" : "DRAFT";
+    if (state.source === "studio" && state.slug) {
+      await reportStudioMwStatus(state.slug, {
+        status: finalStatus,
+        draft_id: result.draftId || state.draftId || "",
+        url: result.url || window.location.href
+      });
+    }
+    if (logFn) logFn(`Completed '${state.slug}' as ${finalStatus}.`);
+    if (state.autoDrain && state.source === "studio") {
+      const queue = await fetchStudioQueue();
+      const next = queue && Array.isArray(queue.ready) ? queue.ready[0] : null;
+      if (next && next.slug) {
+        cachedPayload = null;
+        cachedSlug = "";
+        savePipeline({
+          active: true, source: "studio", slug: next.slug,
+          finalAction: state.finalAction, autoDrain: true, draftId: "", draftUrl: ""
+        });
+        if (logFn) logFn(`Auto-Drain advancing to '${next.slug}'...`);
+        window.location.href = CREATOR_UPLOAD_NEW_URL;
+        return;
+      }
+      if (logFn) logFn("Auto-Drain complete — no more ready listings.");
+    }
+    clearPipeline();
+  }
+
+  async function handlePipelineFailure(state, err, logFn) {
+    const msg = err && err.message ? err.message : String(err);
+    if (msg === "Aborted") {
+      savePipeline({ ...state, active: false, autoDrain: false });
+      if (logFn) logFn("Pipeline aborted by user.");
+      return;
+    }
+    if (msg === "PERMISSION_REQUIRED") {
+      if (logFn) logFn("Folder permission needed; click Resume to continue.");
+      return;
+    }
+    savePipeline({ ...state, active: false, autoDrain: false, lastError: msg });
+    if (state.source === "studio" && state.slug) {
+      await reportStudioMwStatus(state.slug, {
+        status: "FAILED",
+        draft_id: state.draftId || "",
+        url: window.location.href,
+        error: msg
+      });
+    }
+    if (logFn) logFn(`Error (Auto-Drain paused): ${msg}`);
+  }
+
+  async function runPipelineOnCurrentPage(opts = {}) {
+    if (pipelineRunning) return;
+    const state = opts.state || loadPipeline();
+    if (!state || !state.active) return;
+    const logFn = typeof opts.log === "function" ? opts.log : null;
+    pipelineRunning = true;
+    pipelineAborted = false;
+    try {
+      const stage = getRouteStage();
+      if (stage === "other" || stage === "publish_manage") {
+        throw new Error(`Open a Creator Center upload page first (stage: ${stage}).`);
+      }
+      const payload = opts.payload || await resolveActivePayload(state, stage, logFn);
+      const { state: doneState, result } = await runStepsSequentially(state, payload, logFn);
+      await finalizeCompletedUpload(doneState, result, logFn);
+    } catch (err) {
+      await handlePipelineFailure(state, err, logFn);
+    } finally {
+      pipelineRunning = false;
+    }
+  }
+
+  async function startStudioItem(slug, finalAction, autoDrain, logFn) {
+    if (!slug) throw new Error("Missing Studio slug.");
+    const action = finalAction === "publish" ? "publish" : "draft";
+    const state = {
+      active: true, source: "studio", slug: String(slug),
+      finalAction: action, autoDrain: Boolean(autoDrain), draftId: "", draftUrl: ""
+    };
+    cachedPayload = null;
+    cachedSlug = "";
+    savePipeline(state);
+    if (getRouteStage() === "step1_files") {
+      await runPipelineOnCurrentPage({ state, log: logFn });
+      return;
+    }
+    if (logFn) logFn(`Navigating to Creator Center Upload for '${slug}'...`);
+    window.location.href = CREATOR_UPLOAD_NEW_URL;
+  }
+
+  async function startAutoDrain(finalAction, logFn) {
+    const queue = await fetchStudioQueue();
+    const first = queue && Array.isArray(queue.ready) ? queue.ready[0] : null;
+    if (!first || !first.slug) {
+      if (logFn) logFn("Studio queue is empty (no READY listings).");
+      return false;
+    }
+    await startStudioItem(first.slug, finalAction, true, logFn);
+    return true;
+  }
+
+  async function resumePipelineIfActive(logFn) {
+    const state = loadPipeline();
+    if (!state || !state.active) return false;
+    const stage = getRouteStage();
+    if (stage === "other" || stage === "publish_manage") return false;
+    if (logFn) logFn(`Resuming '${state.slug}' on ${stage}...`);
+    await runPipelineOnCurrentPage({ state, log: logFn });
+    return true;
+  }
+
+  // --- Scoped Styles for MUA v4 Draggable 6-Tab Panel ---
+  const MUA_V4_CSS = [
+      `#${ROOT_ID} {`,
+      "  position: fixed; right: 16px; top: 64px; z-index: 999999;",
+      "  font-family: system-ui, -apple-system, sans-serif; font-size: 12px;",
+      "  color: #e6edf3; width: 340px;",
+      "}",
+      `#${ROOT_ID} .mua-pill {`,
+      "  background: #161b22; color: #e6edf3; border: 1px solid #30363d;",
+      "  border-radius: 10px; box-shadow: 0 10px 28px rgba(0,0,0,0.48); overflow: hidden;",
+      "}",
+      `#${ROOT_ID} .mua-head {`,
+      "  display: flex; align-items: center; justify-content: space-between; gap: 6px;",
+      "  padding: 8px 10px; background: #0d1117; border-bottom: 1px solid #30363d;",
+      "  cursor: grab; user-select: none; touch-action: none;",
+      "}",
+      `#${ROOT_ID} .mua-head-title { font-weight: 700; font-size: 12px; }`,
+      `#${ROOT_ID} .mua-step {`,
+      "  font-size: 10px; padding: 2px 6px; border-radius: 999px;",
+      "  background: #1f2937; color: #93c5fd; border: 1px solid #334155;",
+      "}",
+      `#${ROOT_ID} .mua-tabs {`,
+      "  display: flex; flex-wrap: wrap; gap: 3px; padding: 6px 8px;",
+      "  background: #0d1117; border-bottom: 1px solid #30363d;",
+      "}",
+      `#${ROOT_ID} .mua-tab {`,
+      "  flex: 1 1 auto; padding: 4px 6px; font-size: 10px; font-weight: 600;",
+      "  border: 1px solid #30363d; border-radius: 6px; background: #161b22;",
+      "  color: #9ca3af; cursor: pointer;",
+      "}",
+      `#${ROOT_ID} .mua-tab.active {`,
+      "  background: #1f6feb; color: #fff; border-color: #388bfd;",
+      "}",
+      `#${ROOT_ID} .mua-body {`,
+      "  padding: 8px 10px; display: flex; flex-direction: column; gap: 7px;",
+      "  max-height: 70vh; overflow-y: auto;",
+      "}",
+      `#${ROOT_ID} .mua-row { display: flex; gap: 6px; align-items: center; }`,
+      `#${ROOT_ID} .mua-col { display: flex; flex-direction: column; gap: 4px; }`,
+      `#${ROOT_ID} .mua-card {`,
+      "  background: #0d1117; border: 1px solid #30363d; border-radius: 8px;",
+      "  padding: 7px 8px; display: flex; flex-direction: column; gap: 5px;",
+      "}",
+      `#${ROOT_ID} .mua-btn {`,
+      "  background: #21262d; color: #f1f3f5; border: 1px solid #3d4450;",
+      "  border-radius: 6px; padding: 5px 8px; font-size: 11px; font-weight: 600;",
+      "  cursor: pointer;",
+      "}",
+      `#${ROOT_ID} .mua-btn.primary { background: #1f6feb; border-color: #388bfd; }`,
+      `#${ROOT_ID} .mua-btn.ok { background: #238636; border-color: #2ea043; }`,
+      `#${ROOT_ID} .mua-btn.danger { background: #da3633; border-color: #f85149; }`,
+      `#${ROOT_ID} .mua-btn:disabled { opacity: 0.5; cursor: not-allowed; }`,
+      `#${ROOT_ID} .mua-input, #${ROOT_ID} .mua-select, #${ROOT_ID} .mua-textarea {`,
+      "  width: 100%; box-sizing: border-box; background: #0d1117; color: #e6edf3;",
+      "  border: 1px solid #30363d; border-radius: 5px; padding: 4px 6px; font-size: 11px;",
+      "}",
+      `#${ROOT_ID} .mua-label { font-size: 10px; color: #8b949e; }`,
+      `#${ROOT_ID} .mua-muted { font-size: 10px; color: #8b949e; }`,
+      `#${ROOT_ID} .mua-list {`,
+      "  display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow-y: auto;",
+      "}",
+      `#${ROOT_ID} .mua-item {`,
+      "  display: flex; align-items: center; justify-content: space-between; gap: 6px;",
+      "  padding: 5px 6px; background: #161b22; border: 1px solid #30363d;",
+      "  border-radius: 6px; font-size: 11px;",
+      "}",
+      `#${ROOT_ID} .mua-link { color: #93c5fd; text-decoration: underline; font-size: 10px; }`,
+      `#${ROOT_ID} .mua-log {`,
+      "  background: #010409; border: 1px solid #30363d; border-radius: 6px;",
+      "  padding: 6px; font-family: ui-monospace, monospace; font-size: 10px;",
+      "  max-height: 110px; overflow-y: auto; white-space: pre-wrap; color: #c9d1d9;",
+      "}",
+      `#${ROOT_ID} .mua-radio-row {`,
+      "  display: flex; gap: 10px; align-items: center; font-size: 11px;",
+      "}",
+      `#${ROOT_ID} .mua-radio-row label {`,
+      "  display: inline-flex; gap: 4px; align-items: center; cursor: pointer;",
+      "}",
+      `#${ROOT_ID} details summary { cursor: pointer; font-size: 11px; color: #c9d1d9; }`,
+      `#${ROOT_ID} .mua-hidden { display: none !important; }`
+  ].join("\n");
 
   function injectStyles() {
     if (document.getElementById(STYLE_ID)) return;
     const style = document.createElement("style");
     style.id = STYLE_ID;
-    style.textContent = `
-      #${ROOT_ID} { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 13px; color: #f1f1f1; }
-      #mw-mua-toggle {
-        position: fixed; top: 76px; right: 20px; z-index: 99998;
-        background: #00ae42; color: #fff; border: none; border-radius: 999px;
-        padding: 9px 15px; font-weight: 600; font-size: 13px; cursor: pointer;
-        box-shadow: 0 4px 14px rgba(0,0,0,0.45); display: flex; align-items: center; gap: 6px;
-      }
-      #mw-mua-toggle:hover { background: #00c44b; }
-      #mw-mua-panel {
-        position: fixed; top: 120px; right: 20px; width: 455px; max-height: calc(100vh - 138px);
-        z-index: 99999; background: #1d1e20; border: 1px solid #35373b; border-radius: 12px;
-        box-shadow: 0 16px 40px rgba(0,0,0,0.72); display: none; flex-direction: column; overflow: hidden;
-      }
-      #mw-mua-panel.open { display: flex; }
-      .mw-mua-head {
-        padding: 10px 14px; background: #26282b; border-bottom: 1px solid #35373b;
-        display: flex; align-items: center; justify-content: space-between;
-      }
-      .mw-mua-head-left { display: flex; align-items: center; gap: 8px; }
-      .mw-mua-head strong { font-size: 14px; color: #fff; }
-      .mw-mua-step-pill {
-        font-size: 10px; padding: 2px 7px; border-radius: 999px;
-        background: #14532d; color: #86efac; font-weight: 600;
-      }
-      .mw-mua-close { background: none; border: none; color: #aaa; font-size: 18px; cursor: pointer; line-height: 1; }
-      .mw-mua-close:hover { color: #fff; }
-      .mw-mua-tabs { display: flex; background: #18191b; border-bottom: 1px solid #35373b; }
-      .mw-mua-tab {
-        flex: 1; background: none; border: none; color: #9ca3af; padding: 8px 4px;
-        font-size: 11.5px; font-weight: 600; cursor: pointer; border-bottom: 2px solid transparent;
-      }
-      .mw-mua-tab:hover { color: #e5e7eb; }
-      .mw-mua-tab.active { color: #4ade80; border-bottom-color: #00ae42; background: #202226; }
-      .mw-mua-pane { padding: 12px 14px; overflow-y: auto; display: none; flex-direction: column; gap: 10px; }
-      .mw-mua-pane.active { display: flex; }
-      .mw-mua-row { display: flex; gap: 8px; align-items: flex-end; }
-      .mw-mua-field { flex: 1; display: flex; flex-direction: column; gap: 4px; }
-      .mw-mua-field label {
-        font-size: 11px; color: #a9aeb6; text-transform: uppercase; letter-spacing: 0.35px;
-        display: flex; justify-content: space-between; align-items: center;
-      }
-      .mw-mua-input, .mw-mua-select, .mw-mua-textarea {
-        background: #141517; border: 1px solid #3c3f44; border-radius: 6px;
-        color: #fff; padding: 7px 9px; font-size: 12.5px; width: 100%; box-sizing: border-box;
-        font-family: inherit;
-      }
-      .mw-mua-textarea { resize: vertical; line-height: 1.4; }
-      .mw-mua-input:focus, .mw-mua-select:focus, .mw-mua-textarea:focus { outline: none; border-color: #00ae42; }
-      .mw-mua-checks { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; font-size: 12px; color: #d6d9de; }
-      .mw-mua-checks label { display: flex; align-items: center; gap: 5px; cursor: pointer; text-transform: none; }
-      .mw-mua-btn {
-        background: #00ae42; color: #fff; border: none; border-radius: 7px;
-        padding: 8px 11px; font-weight: 600; font-size: 12.5px; cursor: pointer;
-      }
-      .mw-mua-btn:hover { background: #00c44b; }
-      .mw-mua-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-      .mw-mua-btn.secondary { background: #2e3136; color: #e4e6eb; border: 1px solid #44484f; }
-      .mw-mua-btn.secondary:hover { background: #3a3e45; }
-      .mw-mua-btn.accent { background: #2563eb; }
-      .mw-mua-btn.accent:hover { background: #3b82f6; }
-      .mw-mua-btn.danger { background: #dc2626; }
-      .mw-mua-btn.danger:hover { background: #ef4444; }
-      .mw-mua-btn.big { padding: 11px 14px; font-size: 13.5px; }
-      .mw-mua-card {
-        background: #141517; border: 1px solid #303338; border-radius: 8px;
-        padding: 9px 11px; display: flex; flex-direction: column; gap: 6px;
-      }
-      .mw-mua-kv { display: flex; justify-content: space-between; font-size: 12px; gap: 8px; }
-      .mw-mua-kv span:first-child { color: #9ca3af; }
-      .mw-mua-kv span:last-child { color: #f3f4f6; text-align: right; word-break: break-word; }
-      .mw-mua-log {
-        max-height: 150px; overflow-y: auto; background: #101113; border: 1px solid #2c2f34;
-        border-radius: 7px; padding: 7px 9px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 11px; line-height: 1.45; color: #cbd5e1; white-space: pre-wrap;
-      }
-      .mw-mua-status { font-size: 12px; color: #9ecbff; min-height: 16px; line-height: 1.35; }
-      .mw-mua-status.ok { color: #4ade80; }
-      .mw-mua-status.err { color: #f87171; }
-      .mw-mua-list {
-        max-height: 220px; overflow-y: auto; background: #141517;
-        border: 1px solid #303338; border-radius: 8px; padding: 6px;
-        display: flex; flex-direction: column; gap: 3px;
-      }
-      .mw-mua-item {
-        display: flex; align-items: center; justify-content: space-between;
-        padding: 5px 7px; border-radius: 5px; cursor: pointer; user-select: none;
-      }
-      .mw-mua-item:hover { background: #23262b; }
-      .mw-mua-item-left { display: flex; align-items: center; gap: 6px; }
-      .mw-mua-badge {
-        font-size: 10px; padding: 1px 6px; border-radius: 999px; font-weight: 600; text-transform: uppercase;
-      }
-      .mw-mua-badge.breed { background: #164e63; color: #67e8f9; }
-      .mw-mua-badge.dog { background: #7c2d12; color: #fdba74; }
-      .mw-mua-badge.core { background: #14532d; color: #86efac; }
-      .mw-mua-badge.extra { background: #374151; color: #d1d5db; }
-      .mw-mua-badge.bonus { background: #4c1d95; color: #d8b4fe; }
-      .mw-mua-badge.manual { background: #78350f; color: #fde68a; }
-      .mw-mua-count { font-size: 11px; color: #9ca3af; font-variant-numeric: tabular-nums; }
-      .mw-mua-char { font-size: 11px; font-weight: 600; color: #4ade80; }
-      .mw-mua-char.over { color: #f87171; }
-      .mw-mua-meta { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: #9ca3af; }
-      .mw-mua-link { background: none; border: none; color: #9ca3af; text-decoration: underline; cursor: pointer; font-size: 11px; padding: 0; }
-      .mw-mua-link:hover { color: #fff; }
-      .mw-mua-divider { border: none; border-top: 1px solid #303338; margin: 2px 0; }
-      .mw-mua-adv { border: 1px solid #2b2e33; border-radius: 6px; padding: 6px 8px; background: #101113; }
-      .mw-mua-adv summary { cursor: pointer; font-size: 11.5px; color: #9ca3af; font-weight: 600; user-select: none; }
-      .mw-mua-adv[open] summary { margin-bottom: 8px; color: #e5e7eb; }
-    `;
+    style.textContent = MUA_V4_CSS;
     document.head.appendChild(style);
   }
 
-  let tagItems = [];
-  let savedDirHandle = null;
-  let pipelineAborted = false;
-  let pipelineRunning = false;
+  // --- Draggable 6-Tab UI Panel (Pure DOM APIs Only) ---
+  const PANEL_EDGE_PAD = 8;
+  const PANEL_TABS = [
+    ["studio", "Studio Queue"],
+    ["folder", "Folder"],
+    ["catalog", "Catalog"],
+    ["brief", "Brief"],
+    ["tags", "Tags"],
+    ["fill", "Fill"]
+  ];
+  let uiState = null;
+
+  function makeEl(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function clearChildren(node) {
+    if (!node) return;
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function makeBtn(label, cls, onClick) {
+    const b = makeEl("button", `mua-btn ${cls || ""}`.trim(), label);
+    b.type = "button";
+    b.addEventListener("click", onClick);
+    return b;
+  }
+
+  function makeField(labelText, inputEl) {
+    const wrap = makeEl("div", "mua-col");
+    wrap.append(makeEl("label", "mua-label", labelText), inputEl);
+    return wrap;
+  }
+
+  function makeInput(value, placeholder) {
+    const inp = makeEl("input", "mua-input");
+    inp.type = "text";
+    inp.value = value == null ? "" : String(value);
+    if (placeholder) inp.placeholder = placeholder;
+    return inp;
+  }
+
+  function makeSelect(options, selectedValue) {
+    const sel = makeEl("select", "mua-select");
+    for (const [val, text] of options) {
+      const opt = makeEl("option", "", text);
+      opt.value = val;
+      if (val === selectedValue) opt.selected = true;
+      sel.appendChild(opt);
+    }
+    return sel;
+  }
+
+  function clampPanelPosition(root, left, top) {
+    const rect = root.getBoundingClientRect();
+    const width = rect.width || 340;
+    const height = rect.height || 42;
+    const maxLeft = Math.max(PANEL_EDGE_PAD, window.innerWidth - width - PANEL_EDGE_PAD);
+    const maxTop = Math.max(PANEL_EDGE_PAD, window.innerHeight - height - PANEL_EDGE_PAD);
+    return {
+      left: Math.round(Math.min(maxLeft, Math.max(PANEL_EDGE_PAD, left))),
+      top: Math.round(Math.min(maxTop, Math.max(PANEL_EDGE_PAD, top)))
+    };
+  }
+
+  function applyPanelPosition(root, left, top) {
+    const pos = clampPanelPosition(root, left, top);
+    root.style.left = `${pos.left}px`;
+    root.style.top = `${pos.top}px`;
+    root.style.right = "auto";
+    return pos;
+  }
+
+  function reclampPanelIfPositioned(root) {
+    if (root && root.style.left && root.style.left !== "auto") {
+      applyPanelPosition(
+        root, parseFloat(root.style.left) || 0, parseFloat(root.style.top) || 0
+      );
+    }
+  }
+
+  function restorePanelPosition(root) {
+    const raw = gmGet(STORE_KEYS.panelPos, "");
+    if (!raw) return;
+    try {
+      const pos = typeof raw === "object" ? raw : JSON.parse(String(raw));
+      if (pos && Number.isFinite(Number(pos.left)) && Number.isFinite(Number(pos.top))) {
+        applyPanelPosition(root, Number(pos.left), Number(pos.top));
+      }
+    } catch {}
+  }
+
+  function resetPanelPosition(root) {
+    gmSet(STORE_KEYS.panelPos, "");
+    root.style.left = "auto";
+    root.style.right = "16px";
+    root.style.top = "64px";
+  }
+
+  function captureHeaderPointer(handle, pointerId) {
+    if (handle.setPointerCapture && pointerId !== undefined) {
+      try { handle.setPointerCapture(pointerId); } catch {}
+    }
+  }
+
+  function releaseHeaderPointer(handle, pointerId) {
+    if (handle.releasePointerCapture && pointerId !== undefined) {
+      try { handle.releasePointerCapture(pointerId); } catch {}
+    }
+  }
+
+  function isHeaderBtnEvent(ev) {
+    return Boolean(ev.target && ev.target.closest && ev.target.closest("button"));
+  }
+
+  function setupPanelDrag(root, handle) {
+    handle.title = "Drag to move (double-click to reset)";
+    const st = { dragging: false, moved: false, id: null, dx: 0, dy: 0, sx: 0, sy: 0 };
+    let lastPos = null;
+    const finish = (ev) => {
+      if (!st.dragging || (ev && ev.pointerId !== st.id)) return;
+      const pid = st.id;
+      st.dragging = false;
+      st.id = null;
+      handle.style.cursor = "grab";
+      releaseHeaderPointer(handle, pid);
+      if (st.moved && lastPos) gmSet(STORE_KEYS.panelPos, JSON.stringify(lastPos));
+    };
+    handle.addEventListener("pointerdown", (ev) => {
+      if (st.dragging || ev.button !== 0 || isHeaderBtnEvent(ev)) return;
+      const rect = root.getBoundingClientRect();
+      st.dx = ev.clientX - rect.left;
+      st.dy = ev.clientY - rect.top;
+      st.sx = ev.clientX;
+      st.sy = ev.clientY;
+      st.id = ev.pointerId;
+      st.dragging = true;
+      st.moved = false;
+      handle.style.cursor = "grabbing";
+      captureHeaderPointer(handle, ev.pointerId);
+    });
+    window.addEventListener("pointermove", (ev) => {
+      if (!st.dragging || ev.pointerId !== st.id) return;
+      if (ev.pointerType === "mouse" && ev.buttons === 0) { finish(ev); return; }
+      if (!st.moved && Math.hypot(ev.clientX - st.sx, ev.clientY - st.sy) < 3) return;
+      lastPos = applyPanelPosition(root, ev.clientX - st.dx, ev.clientY - st.dy);
+      st.moved = true;
+    });
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    handle.addEventListener("dblclick", (ev) => {
+      if (!isHeaderBtnEvent(ev)) resetPanelPosition(root);
+    });
+    window.addEventListener("resize", () => reclampPanelIfPositioned(root));
+  }
+
+  function appendLog(msg) {
+    if (!uiState) return;
+    const line = `[${new Date().toLocaleTimeString()}] ${String(msg || "")}`;
+    uiState.logs.push(line);
+    if (uiState.logs.length > 60) uiState.logs.shift();
+    const text = uiState.logs.join("\n");
+    for (const box of uiState.logBoxes) {
+      box.textContent = text;
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  function setFinalActionAll(action) {
+    const val = action === "publish" ? "publish" : "draft";
+    gmSet(STORE_KEYS.finalAction, val);
+    if (!uiState) return;
+    for (const r of uiState.finalRadios) r.checked = r.value === val;
+  }
+
+  function buildFinalActionRow(groupSuffix) {
+    const row = makeEl("div", "mua-radio-row");
+    row.appendChild(makeEl("span", "mua-label", "Finish with:"));
+    const current = getStoredFinalAction();
+    for (const [val, label] of [["draft", "Save Draft"], ["publish", "Publish"]]) {
+      const wrap = makeEl("label");
+      const radio = makeEl("input");
+      radio.type = "radio";
+      radio.name = `mua-final-${groupSuffix}`;
+      radio.value = val;
+      radio.checked = val === current;
+      radio.addEventListener("change", () => { if (radio.checked) setFinalActionAll(val); });
+      wrap.append(radio, makeEl("span", "", label));
+      uiState.finalRadios.push(radio);
+      row.appendChild(wrap);
+    }
+    return row;
+  }
+
+  function switchTab(tabId) {
+    if (!uiState) return;
+    uiState.activeTab = tabId;
+    for (const [id, b] of Object.entries(uiState.tabBtns)) {
+      b.classList.toggle("active", id === tabId);
+    }
+    for (const [id, pane] of Object.entries(uiState.panes)) {
+      pane.classList.toggle("mua-hidden", id !== tabId);
+    }
+    reclampPanelIfPositioned(uiState.root);
+  }
+
+  function renderStudioQueueItems(queueData) {
+    clearChildren(uiState.studioReadyList);
+    clearChildren(uiState.studioDraftList);
+    const ready = Array.isArray(queueData.ready) ? queueData.ready : [];
+    const drafts = Array.isArray(queueData.drafts) ? queueData.drafts : [];
+    uiState.studioDraftSummary.textContent = `Saved Drafts (${drafts.length})`;
+    if (!ready.length) {
+      uiState.studioReadyList.appendChild(
+        makeEl("div", "mua-muted", "No upload-ready listings in Studio.")
+      );
+    }
+    for (const item of ready) {
+      const row = makeEl("div", "mua-item");
+      const info = makeEl("div", "mua-col");
+      info.append(
+        makeEl("strong", "", item.slug),
+        makeEl(
+          "span", "mua-muted",
+          `${item.real_photo_count || 0} reals • ${item.filament_count || 0} fil`
+        )
+      );
+      const upBtn = makeBtn("Upload", "primary", () => {
+        startStudioItem(item.slug, getStoredFinalAction(), false, appendLog)
+          .catch((e) => appendLog(`Upload error: ${e.message}`));
+      });
+      row.append(info, upBtn);
+      uiState.studioReadyList.appendChild(row);
+    }
+    for (const d of drafts) {
+      const row = makeEl("div", "mua-item");
+      row.appendChild(makeEl("span", "", d.slug));
+      if (d.mw_url && d.mw_url.startsWith("https://makerworld.com/")) {
+        const a = makeEl("a", "mua-link", d.mw_draft_id ? `Draft #${d.mw_draft_id}` : "Open");
+        a.href = d.mw_url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        row.appendChild(a);
+      }
+      uiState.studioDraftList.appendChild(row);
+    }
+  }
+
+  async function refreshStudioPane(autoSwitch = false) {
+    try {
+      const [st, q] = await Promise.all([fetchStudioStatus(), fetchStudioQueue()]);
+      uiState.studioConnected = Boolean(st && st.connected);
+      const drafts = st ? st.draft_count || 0 : 0;
+      const pub = st ? st.published_count || 0 : 0;
+      const rdy = st ? st.ready_count || 0 : 0;
+      uiState.studioStatus.textContent =
+        `Studio: Connected | Ready: ${rdy} | Drafts: ${drafts} | Pub: ${pub}`;
+      uiState.studioStatus.style.color = "#51cf66";
+      renderStudioQueueItems(q || {});
+      if (autoSwitch && uiState.studioConnected) switchTab("studio");
+    } catch {
+      uiState.studioConnected = false;
+      uiState.studioStatus.textContent = "Studio: Offline (start run.bat or use Folder tab)";
+      uiState.studioStatus.style.color = "#fcc419";
+      if (autoSwitch) switchTab("folder");
+    }
+  }
+
+  function buildStudioPane() {
+    const pane = makeEl("div", "mua-col");
+    const status = makeEl("div", "mua-muted", "Studio: Checking...");
+    const refreshBtn = makeBtn("Refresh", "", () => refreshStudioPane(false));
+    const topRow = makeEl("div", "mua-row");
+    topRow.style.justifyContent = "space-between";
+    topRow.append(status, refreshBtn);
+
+    const actions = makeEl("div", "mua-row");
+    const run1 = makeBtn("Run 1 Next", "primary", async () => {
+      try {
+        const q = await fetchStudioQueue();
+        const first = q && Array.isArray(q.ready) ? q.ready[0] : null;
+        if (!first) { appendLog("Queue empty."); return; }
+        await startStudioItem(first.slug, getStoredFinalAction(), false, appendLog);
+      } catch (e) { appendLog(`Error: ${e.message}`); }
+    });
+    const drain = makeBtn("Auto-Drain", "ok", () => {
+      startAutoDrain(getStoredFinalAction(), appendLog)
+        .catch((e) => appendLog(`Error: ${e.message}`));
+    });
+    const stop = makeBtn("Stop", "danger", () => stopPipeline(appendLog));
+    run1.style.flex = "1";
+    drain.style.flex = "1";
+    actions.append(run1, drain, stop);
+
+    const readyList = makeEl("div", "mua-list");
+    const draftDetails = makeEl("details");
+    const draftSummary = makeEl("summary", "", "Saved Drafts (0)");
+    const draftList = makeEl("div", "mua-list");
+    draftDetails.append(draftSummary, draftList);
+    const logBox = makeEl("div", "mua-log", "Ready.");
+    uiState.logBoxes.push(logBox);
+    uiState.studioStatus = status;
+    uiState.studioReadyList = readyList;
+    uiState.studioDraftSummary = draftSummary;
+    uiState.studioDraftList = draftList;
+    pane.append(topRow, buildFinalActionRow("studio"), actions, readyList, draftDetails, logBox);
+    return pane;
+  }
+
+  function renderFolderSummary(scanned) {
+    clearChildren(uiState.folderCard);
+    if (!scanned) {
+      uiState.folderCard.appendChild(makeEl("div", "mua-muted", "No Upload folder linked."));
+      return;
+    }
+    const mode = scanned.listing ? "Doorbell listing.json" : "Pet Memorial Urn (.3mf)";
+    const reals = (scanned.realMain ? 1 : 0) + (scanned.realOthers ? scanned.realOthers.length : 0);
+    uiState.folderCard.append(
+      makeEl("div", "", `Folder: ${scanned.dirName || "Upload"}`),
+      makeEl("div", "mua-muted", `Mode: ${mode}`),
+      makeEl("div", "mua-muted", `.3mf: ${scanned.file3mf ? scanned.file3mf.name : "Missing"}`),
+      makeEl(
+        "div", "mua-muted",
+        `Covers: ${scanned.cover1 ? "4:3" : "-"} / ${scanned.cover2 ? "3:4" : "-"} • Reals: ${reals}`
+      )
+    );
+  }
+
+  async function handleFolderRun(allowPrompt) {
+    try {
+      let handle = await loadDirHandle();
+      if (!handle && allowPrompt && window.showDirectoryPicker) {
+        handle = await window.showDirectoryPicker({ id: "mw-mua-upload-dir", mode: "read" });
+        await saveDirHandle(handle);
+      }
+      if (!handle) { appendLog("Link an Upload folder first."); return; }
+      const scanned = await scanUploadDirectory(handle, allowPrompt);
+      uiState.lastScanned = scanned;
+      renderFolderSummary(scanned);
+      const brief = { ...loadBrief(), includeBom: uiState.folderBomCheck.checked };
+      const payload = buildPayloadFromFolder(scanned, brief, loadCatalog());
+      const state = {
+        active: true, source: payload.source, slug: payload.slug,
+        finalAction: getStoredFinalAction(), autoDrain: false, draftId: "", draftUrl: ""
+      };
+      savePipeline(state);
+      await runPipelineOnCurrentPage({ state, payload, log: appendLog });
+    } catch (e) { appendLog(`Folder error: ${e.message}`); }
+  }
+
+  function buildFolderPane() {
+    const pane = makeEl("div", "mua-col");
+    const linkBtn = makeBtn("Link Upload Folder", "", async () => {
+      try {
+        const handle = await window.showDirectoryPicker({ id: "mw-mua-upload-dir", mode: "read" });
+        await saveDirHandle(handle);
+        const scanned = await scanUploadDirectory(handle, true);
+        uiState.lastScanned = scanned;
+        renderFolderSummary(scanned);
+        appendLog(`Linked '${handle.name}'.`);
+      } catch (e) { appendLog(`Link error: ${e.message}`); }
+    });
+    const scanBtn = makeBtn("Scan", "", async () => {
+      try {
+        const h = await loadDirHandle();
+        const scanned = await scanUploadDirectory(h, true);
+        uiState.lastScanned = scanned;
+        renderFolderSummary(scanned);
+      } catch (e) { appendLog(`Scan error: ${e.message}`); }
+    });
+    const top = makeEl("div", "mua-row");
+    linkBtn.style.flex = "1";
+    top.append(linkBtn, scanBtn);
+    const card = makeEl("div", "mua-card");
+    const bomWrap = makeEl("label", "mua-row");
+    const bomCheck = makeEl("input");
+    bomCheck.type = "checkbox";
+    bomCheck.checked = loadBrief().includeBom !== false;
+    bomWrap.append(bomCheck, makeEl("span", "mua-muted", "Include PLA Matte BOM (Urn mode)"));
+    const act = makeEl("div", "mua-row");
+    const runBtn = makeBtn("1-Click Upload", "primary", () => handleFolderRun(true));
+    const stopBtn = makeBtn("Stop", "danger", () => stopPipeline(appendLog));
+    const resBtn = makeBtn("Resume", "ok", () => resumePipelineIfActive(appendLog));
+    runBtn.style.flex = "1";
+    act.append(runBtn, stopBtn, resBtn);
+    const logBox = makeEl("div", "mua-log", "Ready.");
+    uiState.logBoxes.push(logBox);
+    uiState.folderCard = card;
+    uiState.folderBomCheck = bomCheck;
+    renderFolderSummary(null);
+    pane.append(top, card, bomWrap, buildFinalActionRow("folder"), act, logBox);
+    return pane;
+  }
+
+  function renderCatalogItems() {
+    clearChildren(uiState.catalogList);
+    const cat = loadCatalog();
+    uiState.catalogCount.textContent = `${cat.length} breeds`;
+    for (const item of cat) {
+      const row = makeEl("div", "mua-item");
+      row.appendChild(makeEl("span", "", `${item.breed} (#${item.releaseNum || "?"})`));
+      const edit = makeBtn("Edit", "", () => openCatalogItemEditor(item));
+      row.appendChild(edit);
+      uiState.catalogList.appendChild(row);
+    }
+  }
+
+  function openCatalogItemEditor(item) {
+    const ed = uiState.catEd;
+    ed.editingId = item ? item.id : null;
+    ed.species.value = item && item.species ? item.species : "cat";
+    ed.breed.value = item && item.breed ? item.breed : "";
+    ed.sample.value = item && item.sampleName ? item.sampleName : "";
+    ed.rel.value = item && item.releaseNum ? item.releaseNum : "";
+    ed.del.classList.toggle("mua-hidden", !item);
+    ed.wrap.classList.remove("mua-hidden");
+  }
+
+  function buildCatalogEditor() {
+    const wrap = makeEl("div", "mua-card mua-hidden");
+    const species = makeSelect(
+      [["cat", "Cat"], ["dog", "Dog"], ["rabbit", "Rabbit"], ["bird", "Bird"], ["other", "Other"]],
+      "cat"
+    );
+    const breed = makeInput("", "Breed name");
+    const sample = makeInput("", "Sample base name");
+    const rel = makeInput("", "Release #");
+    const ed = { editingId: null, wrap, species, breed, sample, rel };
+    const save = makeBtn("Save", "primary", () => {
+      const name = ed.breed.value.trim();
+      if (!name) return;
+      const gen = autoGenerateBreedFields(name, ed.species.value);
+      const list = loadCatalog();
+      const id = ed.editingId || name.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      const next = {
+        ...gen, id, species: ed.species.value, breed: name,
+        sampleName: ed.sample.value.trim() || "Milo",
+        releaseNum: ed.rel.value.trim() || String(list.length + 1)
+      };
+      const idx = list.findIndex((x) => x.id === id);
+      if (idx >= 0) list[idx] = { ...list[idx], ...next };
+      else list.push(next);
+      saveCatalog(list);
+      wrap.classList.add("mua-hidden");
+      renderCatalogItems();
+    });
+    const del = makeBtn("Delete", "danger", () => {
+      if (!ed.editingId) return;
+      saveCatalog(loadCatalog().filter((x) => x.id !== ed.editingId));
+      wrap.classList.add("mua-hidden");
+      renderCatalogItems();
+    });
+    const cancel = makeBtn("Cancel", "", () => wrap.classList.add("mua-hidden"));
+    ed.del = del;
+    const btns = makeEl("div", "mua-row");
+    btns.append(save, del, cancel);
+    wrap.append(
+      makeField("Species", species), makeField("Breed", breed),
+      makeField("Base Name", sample), makeField("Release #", rel), btns
+    );
+    return ed;
+  }
+
+  function buildCatalogPane() {
+    const pane = makeEl("div", "mua-col");
+    const top = makeEl("div", "mua-row");
+    top.style.justifyContent = "space-between";
+    const count = makeEl("span", "mua-muted", "30 breeds");
+    const addBtn = makeBtn("+ New Breed", "primary", () => openCatalogItemEditor(null));
+    top.append(count, addBtn);
+    const list = makeEl("div", "mua-list");
+    const ed = buildCatalogEditor();
+    const ioRow = makeEl("div", "mua-row");
+    ioRow.append(
+      makeBtn("Export", "", () => {
+        navigator.clipboard?.writeText(JSON.stringify(loadCatalog(), null, 2));
+        appendLog("Catalog JSON copied to clipboard.");
+      }),
+      makeBtn("Import", "", () => {
+        const raw = window.prompt("Paste Catalog JSON:");
+        if (!raw) return;
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) { saveCatalog(parsed); renderCatalogItems(); }
+        } catch (e) { appendLog(`Import failed: ${e.message}`); }
+      }),
+      makeBtn("Reset", "", () => { saveCatalog(DEFAULT_CATALOG); renderCatalogItems(); })
+    );
+    uiState.catalogCount = count;
+    uiState.catalogList = list;
+    uiState.catEd = ed;
+    renderCatalogItems();
+    pane.append(top, list, ed.wrap, ioRow);
+    return pane;
+  }
+
+  function buildBriefPane() {
+    const pane = makeEl("div", "mua-col");
+    const b = loadBrief();
+    const mode = makeSelect([["urn", "Pet Memorial Urn Series"], ["general", "General 3D Model"]], b.mode || "urn");
+    const species = makeSelect([["cat", "Cat"], ["dog", "Dog"], ["other", "Other"]], b.species || "cat");
+    const breed = makeInput(b.breed, "e.g. Maine Coon");
+    const cap = makeInput(b.capacity, "240 ml (8.2 fl oz)");
+    const wt = makeInput(b.petWeight, "5 kg (12 lbs)");
+    const rel = makeInput(b.releaseNum, "1");
+    const supports = makeSelect([["none", "None"], ["tree", "Tree supports"]], b.supports || "none");
+    const saveBtn = makeBtn("Save Brief", "primary", () => {
+      saveBrief({
+        ...loadBrief(), mode: mode.value, species: species.value, breed: breed.value.trim(),
+        capacity: cap.value.trim(), petWeight: wt.value.trim(),
+        releaseNum: rel.value.trim(), supports: supports.value
+      });
+      appendLog("Brief saved.");
+    });
+    pane.append(
+      makeField("Template Mode", mode), makeField("Species", species),
+      makeField("Breed / Subject", breed), makeField("Capacity", cap),
+      makeField("Pet Weight", wt), makeField("Release #", rel),
+      makeField("Supports", supports), saveBtn
+    );
+    return pane;
+  }
+
+  function updateTagCountLabel() {
+    const count = uiState.tagItems.filter((t) => t.checked).length;
+    uiState.tagCount.textContent = `Selected: ${count} / ${MAX_V3_TAGS}`;
+  }
+
+  function renderTagCheckList() {
+    clearChildren(uiState.tagList);
+    for (const item of uiState.tagItems) {
+      const row = makeEl("label", "mua-item");
+      const cb = makeEl("input");
+      cb.type = "checkbox";
+      cb.checked = item.checked;
+      cb.addEventListener("change", () => { item.checked = cb.checked; updateTagCountLabel(); });
+      const left = makeEl("span", "mua-row");
+      left.append(cb, makeEl("span", "", item.tag));
+      row.append(left, makeEl("span", "mua-muted", item.count ? String(item.count) : "-"));
+      uiState.tagList.appendChild(row);
+    }
+    updateTagCountLabel();
+  }
+
+  function buildTagsPane() {
+    const pane = makeEl("div", "mua-col");
+    const count = makeEl("span", "mua-muted", `Selected: 0 / ${MAX_V3_TAGS}`);
+    const list = makeEl("div", "mua-list");
+    const verifyBtn = makeBtn("Verify Tags", "primary", async () => {
+      try {
+        const res = await verifyTags(buildTagPlan(loadBrief()));
+        uiState.tagItems = (res.verified || []).slice(0, MAX_V3_TAGS).map((x) => ({
+          tag: x.tag, count: x.count, checked: true
+        }));
+        renderTagCheckList();
+        appendLog(`Verified ${uiState.tagItems.length} tags (cap ${MAX_V3_TAGS}).`);
+      } catch (e) { appendLog(`Tag error: ${e.message}`); }
+    });
+    const injectBtn = makeBtn(`Inject Tags (≤${MAX_V3_TAGS})`, "ok", async () => {
+      try {
+        const chosen = uiState.tagItems.filter((t) => t.checked).map((t) => t.tag);
+        const n = await injectV3Tags(chosen.slice(0, MAX_V3_TAGS), appendLog);
+        appendLog(`Injected ${n} tag(s).`);
+      } catch (e) { appendLog(`Inject error: ${e.message}`); }
+    });
+    const addInp = makeInput("", "Add custom tag");
+    const addBtn = makeBtn("Add", "", () => {
+      const val = addInp.value.trim();
+      if (!val) return;
+      uiState.tagItems.push({ tag: val, count: 0, checked: uiState.tagItems.length < MAX_V3_TAGS });
+      addInp.value = "";
+      renderTagCheckList();
+    });
+    const addRow = makeEl("div", "mua-row");
+    addRow.append(addInp, addBtn);
+    const btnRow = makeEl("div", "mua-row");
+    btnRow.append(verifyBtn, injectBtn);
+    uiState.tagCount = count;
+    uiState.tagList = list;
+    pane.append(count, btnRow, addRow, list);
+    return pane;
+  }
+
+  function buildFillPane() {
+    const pane = makeEl("div", "mua-col");
+    const getCopy = () => {
+      const b = loadBrief();
+      return b.mode === "general" ? generateGeneralWriteups(b) : generateUrnWriteups(b);
+    };
+    const fillTitle = makeBtn("Fill Title & Category", "", async () => {
+      try {
+        const c = getCopy();
+        const inp = findControlNearLabel(/\*?\s*model name/i, "input", document, 5);
+        if (inp) setNativeInputValue(inp, String(c.title || "").slice(0, MAX_TITLE_LEN));
+        await selectMuiCategory({ name: "Pets", searchKeyword: "Pets" });
+        appendLog("Filled title & category.");
+      } catch (e) { appendLog(`Fill error: ${e.message}`); }
+    });
+    const fillDesc = makeBtn("Fill Description", "", () => {
+      const ed = findScopedCKEditor(document);
+      if (ed) { ed.setData(markdownToEditorHtml(getCopy().description || "")); appendLog("Filled description."); }
+      else appendLog("Description editor not found.");
+    });
+    const fillBom = makeBtn("Fill Default BOM", "", async () => {
+      try {
+        await applyV3BomFilaments(DEFAULT_BOM_FILAMENTS, appendLog);
+      } catch (e) { appendLog(`BOM error: ${e.message}`); }
+    });
+    const fillTags = makeBtn(`Fill Tags (≤${MAX_V3_TAGS})`, "", async () => {
+      try {
+        const chosen = uiState.tagItems.filter((t) => t.checked).map((t) => t.tag);
+        await injectV3Tags(chosen.slice(0, MAX_V3_TAGS), appendLog);
+      } catch (e) { appendLog(`Tags error: ${e.message}`); }
+    });
+    pane.append(
+      makeEl("div", "mua-muted", "Manual Creator Center v3 helpers (Brief/Urn copy):"),
+      fillTitle, fillDesc, fillTags, fillBom
+    );
+    return pane;
+  }
+
+  function updateStepPill() {
+    if (!uiState || !uiState.stepPill) return;
+    const labels = {
+      step1_files: "Step 1/4", step2_info: "Step 2/4", step3_profiles: "Step 3/4",
+      step4_publish: "Step 4/4", publish_manage: "Manager", other: "Idle"
+    };
+    uiState.stepPill.textContent = labels[getRouteStage()] || "Idle";
+  }
 
   function mountUI() {
-    if (document.getElementById(ROOT_ID)) return;
+    if (document.getElementById(ROOT_ID) || !document.body) return;
     injectStyles();
-
-    const brief = loadBrief();
-    const root = document.createElement("div");
+    const root = makeEl("div");
     root.id = ROOT_ID;
-    root.innerHTML = `
-      <button id="mw-mua-toggle" type="button">🚀 Upload Assistant</button>
-      <div id="mw-mua-panel" role="dialog" aria-label="Model Upload Assistant v3.1">
-        <div class="mw-mua-head">
-          <div class="mw-mua-head-left">
-            <strong>Upload Assistant v3.1.0</strong>
-            <span id="mw-mua-step" class="mw-mua-step-pill">Step 1</span>
-          </div>
-          <button class="mw-mua-close" type="button" title="Close">×</button>
-        </div>
-
-        <div class="mw-mua-tabs">
-          <button class="mw-mua-tab active" data-tab="auto" type="button">⚡ 1-Click</button>
-          <button class="mw-mua-tab" data-tab="catalog" type="button">📚 Catalog</button>
-          <button class="mw-mua-tab" data-tab="brief" type="button">📝 Brief</button>
-          <button class="mw-mua-tab" data-tab="tags" type="button">🏷️ Tags</button>
-          <button class="mw-mua-tab" data-tab="fill" type="button">✏️ Fill</button>
-        </div>
-
-        <!-- TAB 1: 1-CLICK AUTO UPLOAD -->
-        <div class="mw-mua-pane active" data-pane="auto">
-          <div class="mw-mua-row">
-            <button id="mua-pick-dir" class="mw-mua-btn secondary" type="button" style="flex:1;">📁 Link "Upload" Folder</button>
-            <button id="mua-scan-dir" class="mw-mua-btn secondary" type="button">🔍 Scan</button>
-          </div>
-
-          <div id="mua-scan-card" class="mw-mua-card">
-            <div class="mw-mua-kv"><span>Folder:</span><span id="mua-f-dir">Not linked yet</span></div>
-            <div class="mw-mua-kv"><span>Detected Model:</span><span id="mua-f-breed">—</span></div>
-            <div class="mw-mua-kv"><span>.3mf File:</span><span id="mua-f-3mf">—</span></div>
-            <div class="mw-mua-kv"><span>Covers:</span><span id="mua-f-covers">—</span></div>
-            <div class="mw-mua-kv"><span>Real Photos / Video:</span><span id="mua-f-media">—</span></div>
-          </div>
-
-          <div class="mw-mua-checks">
-            <label><input id="mua-include-bom" type="checkbox" checked /> Include PLA Matte BOM (11101, 11100, 11102)</label>
-          </div>
-
-          <div class="mw-mua-checks">
-            <span style="color:#a9aeb6; font-size:11px; text-transform:uppercase;">Finish with:</span>
-            <label><input type="radio" name="mua-final" value="publish" checked /> <strong>Publish</strong> (Default)</label>
-            <label><input type="radio" name="mua-final" value="draft" /> Save to Draft</label>
-          </div>
-
-          <div class="mw-mua-row">
-            <button id="mua-start-auto" class="mw-mua-btn big" type="button" style="flex:1;">🚀 1-Click Upload</button>
-            <button id="mua-stop-auto" class="mw-mua-btn danger big" type="button" style="display:none;">⏹ Stop</button>
-          </div>
-
-          <button id="mua-resume-auto" class="mw-mua-btn accent" type="button" style="display:none;">▶ Resume Upload Pipeline</button>
-
-          <div id="mua-auto-log" class="mw-mua-log">Ready. 30 Cat & Dog breeds pre-wired. Link your "Upload" folder and click "1-Click Upload".</div>
-        </div>
-
-        <!-- TAB 2: BUILT-IN BREED CATALOG (QUICK-ADD) -->
-        <div class="mw-mua-pane" data-pane="catalog">
-          <div class="mw-mua-meta">
-            <span id="mua-cat-count">Pre-wired breeds</span>
-            <button id="mua-cat-new" class="mw-mua-link" type="button">+ New Breed</button>
-          </div>
-          <div id="mua-cat-list" class="mw-mua-list"></div>
-
-          <div id="mua-cat-editor" class="mw-mua-card" style="display:none;">
-            <div class="mw-mua-row">
-              <div class="mw-mua-field" style="flex:0.65;">
-                <label>Species</label>
-                <select id="mc-species" class="mw-mua-select">
-                  <option value="cat">Cat</option>
-                  <option value="dog">Dog</option>
-                  <option value="rabbit">Rabbit</option>
-                  <option value="bird">Bird</option>
-                  <option value="small">Small Pet</option>
-                  <option value="other">Other</option>
-                </select>
-              </div>
-              <div class="mw-mua-field" style="flex:1.25;"><label>Breed</label><input id="mc-breed" class="mw-mua-input" placeholder="e.g. Ragdoll" /></div>
-            </div>
-            <div class="mw-mua-row">
-              <div class="mw-mua-field"><label>Base Name</label><input id="mc-sample" class="mw-mua-input" placeholder="e.g. Lucy" /></div>
-              <div class="mw-mua-field" style="flex:0.55;"><label>Rel #</label><input id="mc-rel" class="mw-mua-input" /></div>
-            </div>
-
-            <details id="mc-adv" class="mw-mua-adv">
-              <summary>Advanced (Auto-Generated — Optional Override)</summary>
-              <div style="display:flex; flex-direction:column; gap:7px;">
-                <div class="mw-mua-field"><label>Filename Match Keywords</label><input id="mc-keys" class="mw-mua-input" placeholder="Auto-generated from Breed" /></div>
-                <div class="mw-mua-row">
-                  <div class="mw-mua-field"><label>Fine (hrs)</label><input id="mc-fine" class="mw-mua-input" value="10" /></div>
-                  <div class="mw-mua-field"><label>Std (hrs)</label><input id="mc-std" class="mw-mua-input" value="5.5" /></div>
-                </div>
-                <div class="mw-mua-field"><label>Aliases (for Tags)</label><input id="mc-aliases" class="mw-mua-input" placeholder="Auto-generated if blank" /></div>
-                <div class="mw-mua-field"><label>Sculpt Highlights</label><textarea id="mc-hi" class="mw-mua-textarea" rows="2" placeholder="Auto-generated if blank"></textarea></div>
-              </div>
-            </details>
-
-            <div class="mw-mua-row">
-              <button id="mc-save" class="mw-mua-btn" type="button" style="flex:1;">Save Breed</button>
-              <button id="mc-del" class="mw-mua-btn danger" type="button">Delete</button>
-              <button id="mc-cancel" class="mw-mua-btn secondary" type="button">Cancel</button>
-            </div>
-          </div>
-
-          <div class="mw-mua-meta">
-            <button id="mua-cat-export" class="mw-mua-link" type="button">Export JSON</button>
-            <button id="mua-cat-import" class="mw-mua-link" type="button">Import JSON</button>
-            <button id="mua-cat-reset" class="mw-mua-link" type="button">Reset Defaults</button>
-          </div>
-        </div>
-
-        <!-- TAB 3: BRIEF -->
-        <div class="mw-mua-pane" data-pane="brief">
-          <div class="mw-mua-row">
-            <div class="mw-mua-field">
-              <label>Template Mode</label>
-              <select id="mua-mode" class="mw-mua-select">
-                <option value="urn">Pet Memorial Urn Series</option>
-                <option value="general">General 3D Model</option>
-              </select>
-            </div>
-          </div>
-
-          <div id="mua-urn-fields" style="display:flex; flex-direction:column; gap:8px;">
-            <div class="mw-mua-row">
-              <div class="mw-mua-field" style="flex:0.8;">
-                <label>Species</label>
-                <select id="mua-species" class="mw-mua-select">
-                  <option value="cat">Cat</option>
-                  <option value="dog">Dog</option>
-                  <option value="rabbit">Rabbit</option>
-                  <option value="bird">Bird</option>
-                  <option value="small">Small Pet</option>
-                  <option value="other">Other</option>
-                </select>
-              </div>
-              <div class="mw-mua-field" style="flex:1.4;"><label>Breed</label><input id="mua-breed" class="mw-mua-input" /></div>
-              <div class="mw-mua-field" style="flex:0.85;"><label>Base Name</label><input id="mua-sample" class="mw-mua-input" /></div>
-            </div>
-            <div class="mw-mua-field"><label>Aliases / Spellings</label><input id="mua-aliases" class="mw-mua-input" /></div>
-            <div class="mw-mua-field"><label>Sculpt Highlights</label><input id="mua-highlights" class="mw-mua-input" /></div>
-            <div class="mw-mua-row">
-              <div class="mw-mua-field"><label>Capacity</label><input id="mua-capacity" class="mw-mua-input" /></div>
-              <div class="mw-mua-field"><label>Pet Weight</label><input id="mua-weight" class="mw-mua-input" /></div>
-            </div>
-            <div class="mw-mua-row">
-              <div class="mw-mua-field" style="flex:0.55;"><label>Release #</label><input id="mua-release" class="mw-mua-input" /></div>
-              <div class="mw-mua-field" style="flex:1.45;"><label>Previous Releases</label><input id="mua-prev" class="mw-mua-input" /></div>
-            </div>
-            <div class="mw-mua-row">
-              <div class="mw-mua-field" style="flex:1.2;">
-                <label>Supports</label>
-                <select id="mua-supports" class="mw-mua-select">
-                  <option value="none">None (ignore overhang warnings)</option>
-                  <option value="tree">Tree supports (build plate)</option>
-                </select>
-              </div>
-              <div class="mw-mua-field" style="flex:0.6;"><label>Fine (h)</label><input id="mua-fine" class="mw-mua-input" /></div>
-              <div class="mw-mua-field" style="flex:0.6;"><label>Std (h)</label><input id="mua-std" class="mw-mua-input" /></div>
-            </div>
-            <div class="mw-mua-field"><label>Filament</label><input id="mua-filament" class="mw-mua-input" /></div>
-            <div class="mw-mua-checks">
-              <label><input id="mua-custom" type="checkbox" /> Editable Name</label>
-              <label><input id="mua-statue" type="checkbox" /> Statue / Figurine</label>
-              <label><input id="mua-boost" type="checkbox" /> Append Boost Me</label>
-            </div>
-          </div>
-
-          <div id="mua-gen-fields" style="display:none; flex-direction:column; gap:8px;">
-            <div class="mw-mua-field"><label>Model Name (max 50)</label><input id="mua-gen-name" class="mw-mua-input" maxlength="50" /></div>
-            <div class="mw-mua-row">
-              <div class="mw-mua-field"><label>Saved Category</label><select id="mua-gen-cat" class="mw-mua-select"></select></div>
-              <button id="mua-capture-cat" class="mw-mua-btn secondary" type="button">Capture Cat</button>
-            </div>
-            <div class="mw-mua-field"><label>Short Hook</label><textarea id="mua-gen-hook" class="mw-mua-textarea" rows="2"></textarea></div>
-            <div class="mw-mua-field"><label>Key Features (1/line)</label><textarea id="mua-gen-features" class="mw-mua-textarea" rows="3"></textarea></div>
-            <div class="mw-mua-field"><label>Assembly Notes</label><textarea id="mua-gen-assembly" class="mw-mua-textarea" rows="2"></textarea></div>
-            <div class="mw-mua-row">
-              <div class="mw-mua-field"><label>Filament</label><input id="mua-gen-filament" class="mw-mua-input" /></div>
-              <div class="mw-mua-field" style="flex:0.75;"><label>Print Time</label><input id="mua-gen-time" class="mw-mua-input" /></div>
-            </div>
-            <div class="mw-mua-row">
-              <div class="mw-mua-field">
-                <label>Supports</label>
-                <select id="mua-gen-supports" class="mw-mua-select">
-                  <option value="none">Support-free</option>
-                  <option value="tree">Tree supports</option>
-                </select>
-              </div>
-              <div class="mw-mua-field"><label>Tag Seeds</label><input id="mua-gen-seeds" class="mw-mua-input" /></div>
-            </div>
-            <div class="mw-mua-field"><label>Profile Notes</label><input id="mua-gen-prof" class="mw-mua-input" /></div>
-            <div class="mw-mua-field"><label>Community Post Pitch</label><input id="mua-gen-post" class="mw-mua-input" /></div>
-          </div>
-
-          <button id="mua-generate" class="mw-mua-btn" type="button">Generate Write-Ups & Preview →</button>
-        </div>
-
-        <!-- TAB 4: TAGS -->
-        <div class="mw-mua-pane" data-pane="tags">
-          <div class="mw-mua-row">
-            <div class="mw-mua-field" style="flex:0.6;"><label>Target Tags</label><input id="mua-tag-limit" class="mw-mua-input" type="number" min="5" max="50" value="35" /></div>
-            <button id="mua-verify-tags" class="mw-mua-btn" type="button" style="flex:1.4;">Verify MakerWorld Tags</button>
-          </div>
-          <div id="mua-tag-status" class="mw-mua-status">Uses Brief or detected Breed to verify tags.</div>
-          <div id="mua-tag-list" class="mw-mua-list" style="display:none;"></div>
-          <div id="mua-manual-row" class="mw-mua-row" style="display:none;">
-            <input id="mua-manual-tag" class="mw-mua-input" placeholder="Add custom tag..." />
-            <button id="mua-add-manual" class="mw-mua-btn secondary" type="button">Add</button>
-          </div>
-          <div class="mw-mua-row">
-            <button id="mua-tags-replace" class="mw-mua-btn" type="button" style="flex:1;" disabled>Replace Form Tags</button>
-            <button id="mua-tags-merge" class="mw-mua-btn secondary" type="button" disabled>Merge</button>
-          </div>
-          <div class="mw-mua-meta">
-            <span id="mua-tag-counter">Selected: 0 / 50</span>
-            <button id="mua-clear-cache" class="mw-mua-link" type="button">Clear Tag Cache</button>
-          </div>
-        </div>
-
-        <!-- TAB 5: MANUAL FILL -->
-        <div class="mw-mua-pane" data-pane="fill">
-          <div class="mw-mua-field">
-            <label><span>Model Name</span><span id="mua-title-cnt" class="mw-mua-char">0 / 50</span></label>
-            <input id="mua-out-title" class="mw-mua-input" />
-          </div>
-          <div class="mw-mua-checks">
-            <label><input id="mua-apply-cat" type="checkbox" checked /> <span id="mua-cat-label">Set Category: Pets (405)</span></label>
-            <label><input id="mua-enable-post" type="checkbox" checked /> Enable Community Post</label>
-          </div>
-          <div class="mw-mua-field"><label>Model Description</label><textarea id="mua-out-desc" class="mw-mua-textarea" rows="5"></textarea></div>
-          <div class="mw-mua-field">
-            <label><span>Community Post</span><span id="mua-post-cnt" class="mw-mua-char">0 / 500</span></label>
-            <textarea id="mua-out-post" class="mw-mua-textarea" rows="3"></textarea>
-          </div>
-          <div class="mw-mua-field"><label>Print Profile Description</label><textarea id="mua-out-prof" class="mw-mua-textarea" rows="4"></textarea></div>
-          <div id="mua-fill-status" class="mw-mua-status">Ready.</div>
-          <div class="mw-mua-row">
-            <button id="mua-fill-model" class="mw-mua-btn" type="button" style="flex:1;">Fill Model Info</button>
-            <button id="mua-fill-prof" class="mw-mua-btn accent" type="button" style="flex:1;">Fill Print Profile</button>
-          </div>
-          <button id="mua-fill-all" class="mw-mua-btn secondary" type="button">Fill Everything (Text + Tags)</button>
-          <hr class="mw-mua-divider" />
-          <div class="mw-mua-meta">
-            <button id="mua-add-series" class="mw-mua-link" type="button">+ Add Breed to Series History</button>
-            <button id="mua-regen" class="mw-mua-link" type="button">Regenerate</button>
-          </div>
-        </div>
-      </div>
-    `;
+    const pill = makeEl("div", "mua-pill");
+    const head = makeEl("div", "mua-head");
+    const left = makeEl("div", "mua-row");
+    const stepPill = makeEl("span", "mua-step", "Idle");
+    left.append(makeEl("span", "mua-head-title", "MUA v4.0"), stepPill);
+    const collapseBtn = makeBtn("-", "", () => {
+      const hidden = body.classList.toggle("mua-hidden");
+      tabBar.classList.toggle("mua-hidden", hidden);
+      collapseBtn.textContent = hidden ? "+" : "-";
+      reclampPanelIfPositioned(root);
+    });
+    head.append(left, collapseBtn);
+    const tabBar = makeEl("div", "mua-tabs");
+    const body = makeEl("div", "mua-body");
+    uiState = {
+      root, body, tabBar, stepPill, activeTab: "studio",
+      tabBtns: {}, panes: {}, logBoxes: [], logs: [],
+      finalRadios: [], tagItems: [], studioConnected: false
+    };
+    const builders = {
+      studio: buildStudioPane, folder: buildFolderPane, catalog: buildCatalogPane,
+      brief: buildBriefPane, tags: buildTagsPane, fill: buildFillPane
+    };
+    for (const [id, label] of PANEL_TABS) {
+      const b = makeEl("button", "mua-tab", label);
+      b.type = "button";
+      b.addEventListener("click", () => switchTab(id));
+      uiState.tabBtns[id] = b;
+      tabBar.appendChild(b);
+      const pane = builders[id]();
+      uiState.panes[id] = pane;
+      body.appendChild(pane);
+    }
+    pill.append(head, tabBar, body);
+    root.appendChild(pill);
     document.body.appendChild(root);
-
-    const $ = (sel) => root.querySelector(sel);
-    const panel = $("#mw-mua-panel");
-    const stepPill = $("#mw-mua-step");
-    const tabs = [...root.querySelectorAll(".mw-mua-tab")];
-    const panes = [...root.querySelectorAll(".mw-mua-pane")];
-
-    const autoLog = $("#mua-auto-log");
-    const startAutoBtn = $("#mua-start-auto");
-    const stopAutoBtn = $("#mua-stop-auto");
-    const resumeAutoBtn = $("#mua-resume-auto");
-    const includeBomEl = $("#mua-include-bom");
-
-    const modeEl = $("#mua-mode");
-    const urnBox = $("#mua-urn-fields");
-    const genBox = $("#mua-gen-fields");
-    const genCatEl = $("#mua-gen-cat");
-
-    const outTitle = $("#mua-out-title");
-    const outDesc = $("#mua-out-desc");
-    const outPost = $("#mua-out-post");
-    const outProf = $("#mua-out-prof");
-    const applyCatEl = $("#mua-apply-cat");
-    const catLabelEl = $("#mua-cat-label");
-    const enablePostEl = $("#mua-enable-post");
-    const titleCnt = $("#mua-title-cnt");
-    const postCnt = $("#mua-post-cnt");
-    const fillStatus = $("#mua-fill-status");
-
-    const tagLimitEl = $("#mua-tag-limit");
-    const tagStatus = $("#mua-tag-status");
-    const tagListEl = $("#mua-tag-list");
-    const manualRow = $("#mua-manual-row");
-    const manualInput = $("#mua-manual-tag");
-    const tagCounter = $("#mua-tag-counter");
-    const replaceBtn = $("#mua-tags-replace");
-    const mergeBtn = $("#mua-tags-merge");
-
-    let activeCategoryId = 405;
-    let editingCatalogId = null;
-
-    const logAuto = (msg, reset = false) => {
-      const ts = new Date().toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
-      autoLog.textContent = reset ? `[${ts}] ${msg}` : `${autoLog.textContent}\n[${ts}] ${msg}`;
-      autoLog.scrollTop = autoLog.scrollHeight;
-    };
-
-    const setStatus = (el, msg, cls = "") => {
-      el.textContent = msg;
-      el.className = `mw-mua-status ${cls}`;
-    };
-
-    const switchTab = (name) => {
-      tabs.forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
-      panes.forEach((p) => p.classList.toggle("active", p.dataset.pane === name));
-      refreshStepBadge();
-    };
-
-    const refreshStepBadge = () => {
-      const st = getRouteStage();
-      const map = {
-        step1_publish: ["Step 1: .3mf", "#14532d", "#86efac"],
-        step2_model: ["Step 2: Model", "#164e63", "#67e8f9"],
-        step3_profile: ["Step 3: Profile", "#1e3a8a", "#93c5fd"],
-        other: ["MakerWorld", "#374151", "#d1d5db"]
-      };
-      const [label, bg, fg] = map[st] || map.other;
-      stepPill.textContent = label;
-      stepPill.style.background = bg;
-      stepPill.style.color = fg;
-    };
-
-    const getSelectedFinalAction = () =>
-      root.querySelector('input[name="mua-final"]:checked')?.value || "publish";
-
-    const setRunningUI = (running) => {
-      pipelineRunning = running;
-      startAutoBtn.style.display = running ? "none" : "";
-      stopAutoBtn.style.display = running ? "" : "none";
-      if (running) resumeAutoBtn.style.display = "none";
-    };
-
-    // --- Brief Helpers ---
-    const populateCategoryDropdown = (selectedId) => {
-      const cats = loadCategories();
-      genCatEl.innerHTML =
-        `<option value="">Keep current page category</option>` +
-        cats.map((c) => `<option value="${c.id}">${esc(c.name)} (${c.id})</option>`).join("");
-      if (selectedId) genCatEl.value = String(selectedId);
-    };
-
-    const readBriefFromInputs = () => ({
-      mode: modeEl.value,
-      species: $("#mua-species").value,
-      breed: $("#mua-breed").value,
-      aliases: $("#mua-aliases").value,
-      sampleName: $("#mua-sample").value,
-      sculptHighlights: $("#mua-highlights").value,
-      capacity: $("#mua-capacity").value,
-      petWeight: $("#mua-weight").value,
-      releaseNum: $("#mua-release").value,
-      previousReleases: $("#mua-prev").value,
-      seriesPlanned: brief.seriesPlanned || "over two dozen",
-      closureType: brief.closureType || DEFAULT_BRIEF.closureType,
-      filament: $("#mua-filament").value,
-      supports: $("#mua-supports").value,
-      extraFineHours: $("#mua-fine").value,
-      standardHours: $("#mua-std").value,
-      includeCustom: $("#mua-custom").checked,
-      includeStatue: $("#mua-statue").checked,
-      includeBoostInDesc: $("#mua-boost").checked,
-      includeBom: includeBomEl.checked,
-      genName: $("#mua-gen-name").value,
-      genCategoryId: genCatEl.value,
-      genHook: $("#mua-gen-hook").value,
-      genFeatures: $("#mua-gen-features").value,
-      genAssembly: $("#mua-gen-assembly").value,
-      genFilament: $("#mua-gen-filament").value,
-      genSupports: $("#mua-gen-supports").value,
-      genPrintTime: $("#mua-gen-time").value,
-      genProfileNotes: $("#mua-gen-prof").value,
-      genSeeds: $("#mua-gen-seeds").value,
-      genPostPitch: $("#mua-gen-post").value,
-      tagTarget: Number(tagLimitEl.value) || 35,
-      finalAction: getSelectedFinalAction()
-    });
-
-    const loadInputsFromBrief = (b) => {
-      modeEl.value = b.mode || "urn";
-      $("#mua-species").value = b.species || "cat";
-      $("#mua-breed").value = b.breed || "";
-      $("#mua-aliases").value = b.aliases || "";
-      $("#mua-sample").value = b.sampleName || "";
-      $("#mua-highlights").value = b.sculptHighlights || "";
-      $("#mua-capacity").value = b.capacity || "";
-      $("#mua-weight").value = b.petWeight || "";
-      $("#mua-release").value = b.releaseNum || "";
-      $("#mua-prev").value = b.previousReleases || "";
-      $("#mua-filament").value = b.filament || "";
-      $("#mua-supports").value = b.supports || "none";
-      $("#mua-fine").value = b.extraFineHours || "";
-      $("#mua-std").value = b.standardHours || "";
-      $("#mua-custom").checked = Boolean(b.includeCustom);
-      $("#mua-statue").checked = Boolean(b.includeStatue);
-      $("#mua-boost").checked = Boolean(b.includeBoostInDesc);
-      includeBomEl.checked = b.includeBom !== false;
-
-      $("#mua-gen-name").value = b.genName || "";
-      populateCategoryDropdown(b.genCategoryId);
-      $("#mua-gen-hook").value = b.genHook || "";
-      $("#mua-gen-features").value = b.genFeatures || "";
-      $("#mua-gen-assembly").value = b.genAssembly || "";
-      $("#mua-gen-filament").value = b.genFilament || "";
-      $("#mua-gen-supports").value = b.genSupports || "none";
-      $("#mua-gen-time").value = b.genPrintTime || "";
-      $("#mua-gen-prof").value = b.genProfileNotes || "";
-      $("#mua-gen-seeds").value = b.genSeeds || "";
-      $("#mua-gen-post").value = b.genPostPitch || "";
-      tagLimitEl.value = b.tagTarget || 35;
-
-      const radio = root.querySelector(`input[name="mua-final"][value="${b.finalAction || "publish"}"]`);
-      if (radio) radio.checked = true;
-
-      urnBox.style.display = modeEl.value === "urn" ? "flex" : "none";
-      genBox.style.display = modeEl.value === "urn" ? "none" : "flex";
-    };
-
-    const updateCharCounters = () => {
-      const tLen = outTitle.value.length;
-      titleCnt.textContent = `${tLen} / 50`;
-      titleCnt.className = `mw-mua-char ${tLen > 50 ? "over" : ""}`;
-      const pLen = outPost.value.length;
-      postCnt.textContent = `${pLen} / 500`;
-      postCnt.className = `mw-mua-char ${pLen > 500 ? "over" : ""}`;
-    };
-
-    const generatePreview = () => {
-      const current = readBriefFromInputs();
-      saveBrief(current);
-      const out = current.mode === "urn" ? generateUrnWriteups(current) : generateGeneralWriteups(current);
-      outTitle.value = out.title;
-      outDesc.value = out.description;
-      outPost.value = out.communityPost;
-      outProf.value = out.profileDescription;
-      activeCategoryId = out.categoryId;
-
-      if (out.categoryId) {
-        const cats = loadCategories();
-        const found = cats.find((c) => Number(c.id) === Number(out.categoryId));
-        catLabelEl.textContent = `Set Category: ${found ? found.name : "ID"} (${out.categoryId})`;
-        applyCatEl.checked = true;
-        applyCatEl.disabled = false;
-      } else {
-        catLabelEl.textContent = "Keep current page category";
-        applyCatEl.checked = false;
-        applyCatEl.disabled = true;
-      }
-      updateCharCounters();
-      return out;
-    };
-
-    function applyDetectedToBrief(meta) {
-      const current = readBriefFromInputs();
-      current.mode = "urn";
-      if (meta.entry) {
-        const sp = meta.entry.species || "cat";
-        const auto = autoGenerateBreedFields(meta.entry.breed, sp);
-        current.species = sp;
-        current.breed = meta.entry.breed;
-        current.sampleName = meta.entry.sampleName || "";
-        current.aliases = meta.entry.aliases || auto.aliases;
-        current.sculptHighlights = meta.entry.sculptHighlights || auto.sculptHighlights;
-        current.releaseNum = meta.entry.releaseNum || current.releaseNum;
-        current.extraFineHours = meta.entry.extraFineHours || "10";
-        current.standardHours = meta.entry.standardHours || "5.5";
-        current.capacity = meta.parsedCapacity || meta.entry.capacity || (sp === "dog" ? "650 ml (22 fl oz)" : "240 ml (8.2 fl oz)");
-        current.petWeight = meta.parsedWeight || meta.entry.petWeight || (sp === "dog" ? "18 kg (40 lbs)" : "5 kg (12 lbs)");
-      } else {
-        const auto = autoGenerateBreedFields(meta.breed, current.species || "cat");
-        current.breed = meta.breed;
-        current.aliases = auto.aliases;
-        current.sculptHighlights = auto.sculptHighlights;
-        if (meta.parsedCapacity) current.capacity = meta.parsedCapacity;
-        if (meta.parsedWeight) current.petWeight = meta.parsedWeight;
-      }
-      loadInputsFromBrief(current);
-      saveBrief(current);
-      return generatePreview();
-    }
-
-    // --- Scan & Preview Folder ---
-    async function refreshScanCard(allowPrompt = false) {
-      if (!savedDirHandle) savedDirHandle = await loadDirHandle();
-      if (!savedDirHandle) {
-        $("#mua-f-dir").textContent = 'Not linked yet (click "Link Upload Folder")';
-        return null;
-      }
-      const scanned = await scanUploadDirectory(savedDirHandle, allowPrompt);
-      const catalog = loadCatalog();
-      const meta = scanned.file3mf ? parse3mfMetadata(scanned.file3mf.name, catalog) : null;
-
-      $("#mua-f-dir").textContent = scanned.dirName;
-      $("#mua-f-3mf").textContent = scanned.file3mf ? scanned.file3mf.name : "❌ Missing .3mf";
-      $("#mua-f-covers").textContent = `${scanned.cover1 ? "✓ Cover 1" : "❌ Cover 1"}  |  ${scanned.cover2 ? "✓ Cover 2" : "— Cover 2"}`;
-      const realCount = (scanned.realMain ? 1 : 0) + scanned.realOthers.length;
-      $("#mua-f-media").textContent = `${realCount} photos (${scanned.realMain ? "main #1 ✓" : "no main"})  |  ${scanned.video ? "✓ Video" : "No video"}`;
-
-      if (meta) {
-        const cap = meta.parsedCapacity || meta.entry?.capacity || "?";
-        const wt = meta.parsedWeight || meta.entry?.petWeight || "?";
-        const spTag = meta.entry?.species ? `[${titleCase(meta.entry.species)}] ` : "";
-        $("#mua-f-breed").textContent = `${spTag}${meta.breed} (${cap} / ${wt})${meta.entry ? " ✓" : " (unlisted)"}`;
-        applyDetectedToBrief(meta);
-      } else {
-        $("#mua-f-breed").textContent = "No .3mf found";
-      }
-
-      return { scanned, meta };
-    }
-
-    // --- 1-CLICK MULTI-STEP PIPELINE ---
-    async function runPipeline(allowPrompt = false) {
-      if (pipelineRunning) return;
-      pipelineAborted = false;
-      setRunningUI(true);
-      const isAborted = () => pipelineAborted;
-
-      try {
-        const stage = getRouteStage();
-        let state = loadPipeline() || {
-          active: true,
-          finalAction: getSelectedFinalAction(),
-          step1Done: false,
-          step2Done: false
-        };
-        state.active = true;
-        state.finalAction = getSelectedFinalAction();
-        savePipeline(state);
-
-        if (!savedDirHandle) savedDirHandle = await loadDirHandle();
-        if (!savedDirHandle) {
-          if (!allowPrompt) throw new Error("No Upload folder linked.");
-          savedDirHandle = await window.showDirectoryPicker({ id: "mw-mua-upload-dir", mode: "read" });
-          await saveDirHandle(savedDirHandle);
-        }
-
-        logAuto(`Scanning "${savedDirHandle.name}"...`, stage === "step1_publish");
-        const { scanned, meta } = await refreshScanCard(allowPrompt);
-        if (!scanned.file3mf) throw new Error('No .3mf file found inside "Upload" folder.');
-
-        // ===== STEP 1: /publish (.3mf upload -> Next Step) =====
-        if (stage === "step1_publish") {
-          logAuto(`Matched: ${meta.breed} | ${scanned.file3mf.name}`);
-          let inputs = findFileInputs();
-          if (!inputs.file3mf) {
-            const yesOption = [...document.querySelectorAll("label, span, div")]
-              .filter((el) => !el.closest(`#${ROOT_ID}`) && isVisible(el))
-              .find((el) => /^Yes\s*\(earn extra points reward\)$/i.test((el.innerText || "").trim()));
-            if (yesOption) {
-              logAuto('Selecting "Yes (earn extra points reward)"...');
-              yesOption.click();
-              await waitUntil(() => Boolean(findFileInputs().file3mf), { timeoutMs: 10000, isAborted });
-              inputs = findFileInputs();
-            }
-          }
-          if (!inputs.file3mf) throw new Error("Step 1 .3mf file input not found.");
-
-          logAuto("Uploading .3mf file...");
-          injectFilesToInput(inputs.file3mf, scanned.file3mf);
-
-          logAuto("Waiting for MakerWorld to parse .3mf...");
-          await waitUntil(
-            () => {
-              const f = findFormik();
-              if (!f) return false;
-              const status = f.values.uploading3mfStatus;
-              const hasUrl = Boolean(f.values.model3Mf?.url);
-              const nextBtn = findActionButton(/^Next Step$/i);
-              return (status === 2 || hasUrl) && nextBtn && !nextBtn.disabled;
-            },
-            { timeoutMs: 180000, isAborted }
-          );
-
-          await sleep(700);
-          const nextBtn = findActionButton(/^Next Step$/i);
-          if (!nextBtn) throw new Error('"Next Step" button not found.');
-          state.step1Done = true;
-          savePipeline(state);
-          logAuto('Clicking "Next Step" → moving to Model Info...');
-          nextBtn.click();
-
-          await waitUntil(() => getRouteStage() === "step2_model", { timeoutMs: 30000, isAborted });
-          await sleep(1200);
-        }
-
-        // ===== STEP 2: /drafts/{id}/edit =====
-        if (getRouteStage() === "step2_model") {
-          logAuto("On Step 2 (Model Information). Preparing media & SEO...");
-          await waitUntil(() => Boolean(findFormik()) && Boolean(findFileInputs().cover43), { timeoutMs: 25000, isAborted });
-
-          const formik = findFormik();
-          const inputs = findFileInputs();
-
-          if (scanned.cover1 && !(formik.values.cover || formik.values.coverLandscape)) {
-            logAuto(`Uploading 4:3 Cover (${scanned.cover1.name})...`);
-            injectFilesToInput(inputs.cover43, scanned.cover1);
-            await waitUntil(
-              () => {
-                const f = findFormik();
-                return (
-                  f &&
-                  !f.values.coverIsUploading &&
-                  Boolean(f.values.cover || f.values.coverLandscape) &&
-                  !findCoverModalSubmitButton()
-                );
-              },
-              {
-                timeoutMs: 60000,
-                autoConfirmModal: true,
-                onModalClick: (lbl) => logAuto(`Auto-clicked "${lbl}" on 4:3 cover modal...`),
-                isAborted
-              }
-            );
-            logAuto("✓ 4:3 Cover uploaded.");
-            await sleep(600);
-          }
-
-          if (scanned.cover2 && inputs.cover34 && !findFormik()?.values?.coverPortrait) {
-            logAuto(`Uploading 3:4 Cover (${scanned.cover2.name})...`);
-            injectFilesToInput(inputs.cover34, scanned.cover2);
-            await waitUntil(
-              () => {
-                const f = findFormik();
-                return (
-                  f &&
-                  !f.values.appCoverIsUploading &&
-                  Boolean(f.values.coverPortrait) &&
-                  !findCoverModalSubmitButton()
-                );
-              },
-              {
-                timeoutMs: 60000,
-                autoConfirmModal: true,
-                onModalClick: (lbl) => logAuto(`Auto-clicked "${lbl}" on 3:4 cover modal...`),
-                isAborted
-              }
-            );
-            logAuto("✓ 3:4 Cover uploaded.");
-            await sleep(600);
-          }
-
-          if (scanned.video && inputs.video && !(findFormik()?.values?.designVideo?.length)) {
-            logAuto(`Uploading Video (${scanned.video.name})...`);
-            injectFilesToInput(inputs.video, scanned.video);
-            await waitUntil(
-              () => {
-                const f = findFormik();
-                return f && !f.values.videosIsUploading && (f.values.designVideo?.length || 0) > 0;
-              },
-              { timeoutMs: 180000, isAborted }
-            );
-            logAuto("✓ Video uploaded.");
-            await sleep(500);
-          }
-
-          if (inputs.realPhotos && (scanned.realMain || scanned.realOthers.length)) {
-            const currentReal = findFormik()?.values?.realPictures?.length || 0;
-            if (currentReal === 0) {
-              if (scanned.realMain) {
-                logAuto(`Uploading main real photo to Slot #1 (${scanned.realMain.name})...`);
-                injectFilesToInput(inputs.realPhotos, scanned.realMain);
-                await waitUntil(
-                  () => {
-                    const f = findFormik();
-                    return f && !f.values.realPicturesIsUploading && (f.values.realPictures?.length || 0) >= 1;
-                  },
-                  { timeoutMs: 60000, isAborted }
-                );
-                logAuto("✓ Main real photo locked into Slot #1.");
-                await sleep(400);
-              }
-              if (scanned.realOthers.length) {
-                const beforeCount = findFormik()?.values?.realPictures?.length || 0;
-                logAuto(`Uploading ${scanned.realOthers.length} additional real photos...`);
-                injectFilesToInput(inputs.realPhotos, scanned.realOthers);
-                await waitUntil(
-                  () => {
-                    const f = findFormik();
-                    return (
-                      f &&
-                      !f.values.realPicturesIsUploading &&
-                      (f.values.realPictures?.length || 0) >= beforeCount + scanned.realOthers.length
-                    );
-                  },
-                  { timeoutMs: 120000, isAborted }
-                );
-                logAuto(`✓ All real photos uploaded (${findFormik()?.values?.realPictures?.length} total).`);
-              }
-            }
-          }
-
-          const generated = generatePreview();
-          logAuto("Filling Model Name, Category (Pets), Description & Community Post...");
-          applyModelInfoToForm({
-            title: generated.title,
-            categoryId: generated.categoryId,
-            applyCategory: true,
-            descriptionText: generated.description,
-            enablePost: true,
-            communityPost: generated.communityPost
-          });
-
-          logAuto("Verifying & injecting MakerWorld tags...");
-          const currentBrief = readBriefFromInputs();
-          const tagRes = await verifyTags(buildTagPlan(currentBrief));
-          const target = Math.max(5, Math.min(50, Number(currentBrief.tagTarget) || 35));
-          const chosenTags = tagRes.verified.slice(0, target).map((x) => x.tag);
-          if (chosenTags.length) {
-            const count = applyTagsToFormik(chosenTags, "replace");
-            logAuto(`✓ Injected ${count} verified tags (Cache: ${tagRes.cachedHits}, API: ${tagRes.apiCalls}).`);
-          }
-
-          if (currentBrief.includeBom !== false) {
-            try {
-              await applyBomFilaments(logAuto, isAborted);
-            } catch (bomErr) {
-              if (bomErr.message === "ABORTED") throw bomErr;
-              logAuto(`⚠ BOM step skipped: ${bomErr.message}`);
-            }
-          }
-
-          await sleep(1000);
-          const nextProfileBtn = findActionButton(/Add Print Profile/i);
-          if (!nextProfileBtn) throw new Error('"Add Print Profile" button not found.');
-          state.step2Done = true;
-          savePipeline(state);
-          logAuto('Clicking "Add Print Profile" → moving to Step 3...');
-          nextProfileBtn.click();
-
-          await waitUntil(() => getRouteStage() === "step3_profile", { timeoutMs: 30000, isAborted });
-          await sleep(1200);
-        }
-
-        // ===== STEP 3: /drafts/{id}/createPrintProfile =====
-        if (getRouteStage() === "step3_profile") {
-          logAuto("On Step 3 (Print Profile Information)...");
-          await waitUntil(() => Boolean(findFormik()), { timeoutMs: 25000, isAborted });
-          await sleep(800);
-
-          const hasRealPhotos = Boolean(scanned.realMain || scanned.realOthers.length);
-          let pInputs = findFileInputs();
-
-          if (hasRealPhotos) {
-            await removeDefaultProfileCover(pInputs.profilePhotos, logAuto, isAborted);
-
-            pInputs = findFileInputs();
-            const currentProfilePics = findFormik()?.values?.auxiliaryPictures?.length || 0;
-            if (pInputs.profilePhotos && currentProfilePics === 0) {
-              if (scanned.realMain) {
-                logAuto(`Uploading main real photo to Print Profile Slot #1 (${scanned.realMain.name})...`);
-                injectFilesToInput(pInputs.profilePhotos, scanned.realMain);
-                await waitUntil(
-                  () => {
-                    const f = findFormik();
-                    return f && !f.values.profilePicturesIsUploading && (f.values.auxiliaryPictures?.length || 0) >= 1;
-                  },
-                  { timeoutMs: 60000, isAborted }
-                );
-                logAuto("✓ Main real photo locked into Print Profile Slot #1.");
-                await sleep(400);
-              }
-              if (scanned.realOthers.length) {
-                const beforeCount = findFormik()?.values?.auxiliaryPictures?.length || 0;
-                logAuto(`Uploading ${scanned.realOthers.length} additional real photos to Print Profile...`);
-                injectFilesToInput(pInputs.profilePhotos, scanned.realOthers);
-                await waitUntil(
-                  () => {
-                    const f = findFormik();
-                    return (
-                      f &&
-                      !f.values.profilePicturesIsUploading &&
-                      (f.values.auxiliaryPictures?.length || 0) >= beforeCount + scanned.realOthers.length
-                    );
-                  },
-                  { timeoutMs: 120000, isAborted }
-                );
-                logAuto(`✓ All Print Profile real photos uploaded (${findFormik()?.values?.auxiliaryPictures?.length} total).`);
-              }
-            }
-          }
-
-          const generated = generatePreview();
-          logAuto("Filling Print Profile Description...");
-          applyProfileDescToForm(generated.profileDescription);
-
-          ensureProfileGuidelinesChecked(logAuto);
-
-          await sleep(1000);
-          const action = state.finalAction || getSelectedFinalAction();
-          const targetRegex = action === "draft" ? /^Save to draft$/i : /^Publish$/i;
-          const finalBtn = findActionButton(targetRegex);
-          if (!finalBtn) throw new Error(`Final button (${action}) not found.`);
-
-          savePipeline(null);
-          logAuto(`Clicking "${finalBtn.innerText.trim()}"...`);
-          finalBtn.click();
-          logAuto(`🎉 Done! Listing submitted via "${finalBtn.innerText.trim()}".`);
-        }
-      } catch (err) {
-        if (err.message === "ABORTED") {
-          savePipeline(null);
-          logAuto("⏹ Automation stopped by user.");
-        } else if (err.message === "PERMISSION_REQUIRED") {
-          logAuto('⏸ Chrome needs 1 click to re-confirm folder access. Click "Resume Upload Pipeline" above.');
-          resumeAutoBtn.style.display = "";
-        } else {
-          savePipeline(null);
-          logAuto(`❌ Error: ${err.message}`);
-        }
-      } finally {
-        setRunningUI(false);
-      }
-    }
-
-    // --- Catalog Tab Rendering (Quick-Add) ---
-    const renderCatalogList = () => {
-      const cat = loadCatalog();
-      const catsCount = cat.filter((x) => (x.species || "cat") === "cat").length;
-      const dogsCount = cat.filter((x) => x.species === "dog").length;
-      $("#mua-cat-count").textContent = `${cat.length} breeds (${catsCount} Cats, ${dogsCount} Dogs)`;
-      $("#mua-cat-list").innerHTML = cat
-        .map((item) => {
-          const sp = item.species || "cat";
-          const spBadge = sp === "dog" ? `<span class="mw-mua-badge dog">Dog</span>` : `<span class="mw-mua-badge core">Cat</span>`;
-          return `
-            <div class="mw-mua-item" data-id="${esc(item.id)}">
-              <span class="mw-mua-item-left">
-                ${spBadge}
-                <strong>${esc(item.breed)}</strong>
-                <span class="mw-mua-badge breed">${esc(item.sampleName || "—")}</span>
-              </span>
-              <span class="mw-mua-count">#${esc(item.releaseNum || "?")}</span>
-            </div>
-          `;
-        })
-        .join("");
-    };
-
-    const openCatalogEditor = (item) => {
-      editingCatalogId = item ? item.id : null;
-      const cat = loadCatalog();
-      const maxRel = cat.reduce((m, x) => Math.max(m, parseInt(x.releaseNum, 10) || 0), 0);
-
-      $("#mc-species").value = item?.species || "cat";
-      $("#mc-breed").value = item?.breed || "";
-      $("#mc-sample").value = item?.sampleName || "";
-      $("#mc-rel").value = item?.releaseNum || String(maxRel + 1);
-      $("#mc-keys").value = item?.matchKeys || "";
-      $("#mc-fine").value = item?.extraFineHours || "10";
-      $("#mc-std").value = item?.standardHours || "5.5";
-      $("#mc-aliases").value = item?.aliases || "";
-      $("#mc-hi").value = item?.sculptHighlights || "";
-      $("#mc-adv").open = false;
-      $("#mc-del").style.display = item ? "" : "none";
-      $("#mua-cat-editor").style.display = "flex";
-      $("#mc-breed").focus();
-    };
-
-    // --- Tag Tab Rendering ---
-    const updateTagCounter = () => {
-      const selected = tagItems.filter((x) => x.checked).length;
-      const inForm = findFormik()?.values?.tags?.length ?? "?";
-      tagCounter.textContent = `Selected: ${selected} / 50  •  In Form: ${inForm}`;
-      replaceBtn.disabled = selected === 0;
-      mergeBtn.disabled = selected === 0;
-    };
-
-    const renderTagList = () => {
-      tagListEl.style.display = tagItems.length ? "flex" : "none";
-      manualRow.style.display = tagItems.length ? "flex" : "none";
-      tagListEl.innerHTML = tagItems
-        .map(
-          (it, idx) => `
-          <label class="mw-mua-item">
-            <span class="mw-mua-item-left">
-              <input type="checkbox" data-idx="${idx}" ${it.checked ? "checked" : ""} />
-              <span>${esc(it.tag)}</span>
-              <span class="mw-mua-badge ${it.tier}">${it.tier}</span>
-            </span>
-            <span class="mw-mua-count">${it.count > 0 ? it.count.toLocaleString() : "—"}</span>
-          </label>
-        `
-        )
-        .join("");
-      updateTagCounter();
-    };
-
-    // --- Event Listeners ---
-    $("#mw-mua-toggle").addEventListener("click", () => {
-      panel.classList.toggle("open");
-      if (panel.classList.contains("open")) {
-        refreshStepBadge();
-        updateTagCounter();
-      }
-    });
-    $(".mw-mua-close").addEventListener("click", () => panel.classList.remove("open"));
-    tabs.forEach((t) => t.addEventListener("click", () => switchTab(t.dataset.tab)));
-
-    $("#mua-pick-dir").addEventListener("click", async () => {
-      try {
-        savedDirHandle = await window.showDirectoryPicker({ id: "mw-mua-upload-dir", mode: "read" });
-        await saveDirHandle(savedDirHandle);
-        logAuto(`Linked folder "${savedDirHandle.name}".`, true);
-        await refreshScanCard(true);
-      } catch (err) {
-        if (err.name !== "AbortError") logAuto(`Folder error: ${err.message}`);
-      }
-    });
-
-    $("#mua-scan-dir").addEventListener("click", async () => {
-      try {
-        await refreshScanCard(true);
-        logAuto("Folder rescanned.");
-      } catch (err) {
-        logAuto(`Scan error: ${err.message}`);
-      }
-    });
-
-    includeBomEl.addEventListener("change", () => saveBrief(readBriefFromInputs()));
-    root.querySelectorAll('input[name="mua-final"]').forEach((r) =>
-      r.addEventListener("change", () => saveBrief(readBriefFromInputs()))
-    );
-
-    startAutoBtn.addEventListener("click", () => runPipeline(true));
-    resumeAutoBtn.addEventListener("click", () => runPipeline(true));
-    stopAutoBtn.addEventListener("click", () => {
-      pipelineAborted = true;
-      savePipeline(null);
-    });
-
-    $("#mua-cat-list").addEventListener("click", (e) => {
-      const row = e.target.closest(".mw-mua-item");
-      if (!row) return;
-      const item = loadCatalog().find((x) => x.id === row.dataset.id);
-      if (item) openCatalogEditor(item);
-    });
-    $("#mua-cat-new").addEventListener("click", () => openCatalogEditor(null));
-    $("#mc-cancel").addEventListener("click", () => ($("#mua-cat-editor").style.display = "none"));
-    $("#mc-save").addEventListener("click", () => {
-      const breed = $("#mc-breed").value.trim();
-      if (!breed) return alert("Breed name is required.");
-      const species = $("#mc-species").value || "cat";
-      const auto = autoGenerateBreedFields(breed, species);
-      const cat = loadCatalog();
-      const existing = editingCatalogId ? cat.find((x) => x.id === editingCatalogId) : null;
-
-      const entry = {
-        id: editingCatalogId || breed.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
-        species,
-        breed,
-        sampleName: $("#mc-sample").value.trim(),
-        releaseNum: $("#mc-rel").value.trim(),
-        matchKeys: $("#mc-keys").value.trim() || auto.matchKeys,
-        capacity: existing?.capacity || (species === "dog" ? "650 ml (22 fl oz)" : "240 ml (8.2 fl oz)"),
-        petWeight: existing?.petWeight || (species === "dog" ? "18 kg (40 lbs)" : "5 kg (12 lbs)"),
-        extraFineHours: $("#mc-fine").value.trim() || "10",
-        standardHours: $("#mc-std").value.trim() || "5.5",
-        aliases: $("#mc-aliases").value.trim() || auto.aliases,
-        sculptHighlights: $("#mc-hi").value.trim() || auto.sculptHighlights
-      };
-      const idx = cat.findIndex((x) => x.id === entry.id);
-      if (idx >= 0) cat[idx] = entry;
-      else cat.push(entry);
-      saveCatalog(cat);
-      $("#mua-cat-editor").style.display = "none";
-      renderCatalogList();
-    });
-    $("#mc-del").addEventListener("click", () => {
-      if (!editingCatalogId) return;
-      saveCatalog(loadCatalog().filter((x) => x.id !== editingCatalogId));
-      $("#mua-cat-editor").style.display = "none";
-      renderCatalogList();
-    });
-    $("#mua-cat-export").addEventListener("click", () => {
-      navigator.clipboard?.writeText(JSON.stringify(loadCatalog(), null, 2));
-      alert("Catalog JSON copied to clipboard!");
-    });
-    $("#mua-cat-import").addEventListener("click", () => {
-      const raw = prompt("Paste exported Catalog JSON:");
-      if (!raw) return;
-      try {
-        const parsed = JSON.parse(raw);
-        if (!Array.isArray(parsed)) throw new Error("Must be a JSON array.");
-        saveCatalog(parsed);
-        renderCatalogList();
-      } catch (e) {
-        alert(`Invalid JSON: ${e.message}`);
-      }
-    });
-    $("#mua-cat-reset").addEventListener("click", () => {
-      if (confirm("Reset Catalog to all 30 built-in Cat & Dog breeds?")) {
-        saveCatalog(DEFAULT_CATALOG.map((x) => ({ ...x })));
-        renderCatalogList();
-      }
-    });
-
-    modeEl.addEventListener("change", () => {
-      urnBox.style.display = modeEl.value === "urn" ? "flex" : "none";
-      genBox.style.display = modeEl.value === "urn" ? "none" : "flex";
-      saveBrief(readBriefFromInputs());
-    });
-    root.querySelector('[data-pane="brief"]').addEventListener("input", () => saveBrief(readBriefFromInputs()));
-    root.querySelector('[data-pane="brief"]').addEventListener("change", () => saveBrief(readBriefFromInputs()));
-
-    $("#mua-capture-cat").addEventListener("click", () => {
-      const catId = findFormik()?.values?.categoryId;
-      if (!catId) return alert("Select a category on MakerWorld first.");
-      const name = prompt(`Captured Category ID ${catId}. Name:`, "Custom Category");
-      if (!name?.trim()) return;
-      const cats = loadCategories().filter((c) => Number(c.id) !== Number(catId));
-      cats.push({ id: Number(catId), name: name.trim() });
-      saveCategories(cats);
-      populateCategoryDropdown(catId);
-      saveBrief(readBriefFromInputs());
-    });
-
-    $("#mua-generate").addEventListener("click", () => {
-      generatePreview();
-      switchTab("fill");
-    });
-    $("#mua-regen").addEventListener("click", generatePreview);
-    outTitle.addEventListener("input", updateCharCounters);
-    outPost.addEventListener("input", updateCharCounters);
-
-    $("#mua-add-series").addEventListener("click", () => {
-      const b = readBriefFromInputs();
-      if (b.mode !== "urn" || !b.breed.trim()) return setStatus(fillStatus, "Enter a Breed first.", "err");
-      const preset = SPECIES_PRESETS[b.species] || SPECIES_PRESETS.other;
-      const breedName = titleCase(b.breed);
-      const label = preset.word && !breedName.toLowerCase().includes(preset.word)
-        ? `${breedName} ${preset.label} Memorial Urn`
-        : `${breedName} Memorial Urn`;
-      const existing = b.previousReleases.split(",").map((s) => s.trim()).filter(Boolean);
-      if (!existing.some((x) => x.toLowerCase() === label.toLowerCase())) {
-        existing.push(label);
-        $("#mua-prev").value = existing.join(", ");
-      }
-      const nextNum = parseInt(b.releaseNum, 10);
-      if (!isNaN(nextNum)) $("#mua-release").value = String(nextNum + 1);
-      saveBrief(readBriefFromInputs());
-      setStatus(fillStatus, `Added "${label}" to Series History!`, "ok");
-    });
-
-    $("#mua-verify-tags").addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      const current = readBriefFromInputs();
-      saveBrief(current);
-      const target = Math.max(5, Math.min(50, Number(tagLimitEl.value) || 35));
-      btn.disabled = true;
-      setStatus(tagStatus, "Checking MakerWorld tags...");
-      try {
-        const plan = buildTagPlan(current);
-        const res = await verifyTags(plan, (done, total) => setStatus(tagStatus, `Querying (${done}/${total})...`));
-        tagItems = [
-          ...res.verified.map((it, i) => ({ ...it, checked: i < target })),
-          ...res.bonus.map((it) => ({ ...it, checked: false }))
-        ];
-        renderTagList();
-        setStatus(tagStatus, `Found ${res.verified.length} verified (+${res.bonus.length} bonus).`, "ok");
-      } catch (err) {
-        setStatus(tagStatus, err.message, "err");
-      } finally {
-        btn.disabled = false;
-      }
-    });
-
-    tagListEl.addEventListener("change", (e) => {
-      const cb = e.target.closest("input[type='checkbox']");
-      if (!cb) return;
-      const idx = Number(cb.dataset.idx);
-      if (tagItems[idx]) {
-        tagItems[idx].checked = cb.checked;
-        updateTagCounter();
-      }
-    });
-
-    const addManual = () => {
-      const val = manualInput.value.trim();
-      if (!val) return;
-      if (!tagItems.some((x) => x.tag.toLowerCase() === val.toLowerCase())) {
-        tagItems.unshift({ tag: val, count: 0, tier: "manual", checked: true });
-        renderTagList();
-      }
-      manualInput.value = "";
-    };
-    $("#mua-add-manual").addEventListener("click", addManual);
-    manualInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        addManual();
-      }
-    });
-
-    replaceBtn.addEventListener("click", () => {
-      try {
-        const count = applyTagsToFormik(tagItems.filter((x) => x.checked).map((x) => x.tag), "replace");
-        setStatus(tagStatus, `Replaced with ${count}/50 tags!`, "ok");
-        setTimeout(updateTagCounter, 120);
-      } catch (err) {
-        setStatus(tagStatus, err.message, "err");
-      }
-    });
-    mergeBtn.addEventListener("click", () => {
-      try {
-        const count = applyTagsToFormik(tagItems.filter((x) => x.checked).map((x) => x.tag), "merge");
-        setStatus(tagStatus, `Merged (${count}/50 total)!`, "ok");
-        setTimeout(updateTagCounter, 120);
-      } catch (err) {
-        setStatus(tagStatus, err.message, "err");
-      }
-    });
-    $("#mua-clear-cache").addEventListener("click", () => {
-      localStorage.removeItem(CACHE_KEY);
-      setStatus(tagStatus, "Tag cache cleared.", "ok");
-    });
-
-    $("#mua-fill-model").addEventListener("click", () => {
-      try {
-        const updated = applyModelInfoToForm({
-          title: outTitle.value,
-          categoryId: activeCategoryId,
-          applyCategory: applyCatEl.checked,
-          descriptionText: outDesc.value,
-          enablePost: enablePostEl.checked,
-          communityPost: outPost.value
-        });
-        setStatus(fillStatus, `Filled: ${updated.join(", ")}.`, "ok");
-      } catch (err) {
-        setStatus(fillStatus, err.message, "err");
-      }
-    });
-    $("#mua-fill-prof").addEventListener("click", () => {
-      try {
-        setStatus(fillStatus, applyProfileDescToForm(outProf.value), "ok");
-      } catch (err) {
-        setStatus(fillStatus, err.message, "err");
-      }
-    });
-    $("#mua-fill-all").addEventListener("click", () => {
-      try {
-        const updated = applyModelInfoToForm({
-          title: outTitle.value,
-          categoryId: activeCategoryId,
-          applyCategory: applyCatEl.checked,
-          descriptionText: outDesc.value,
-          enablePost: enablePostEl.checked,
-          communityPost: outPost.value
-        });
-        if (outProf.value.trim()) {
-          applyProfileDescToForm(outProf.value);
-          updated.push("Profile Desc");
-        }
-        const selected = tagItems.filter((x) => x.checked).map((x) => x.tag);
-        if (selected.length) updated.push(`${applyTagsToFormik(selected, "replace")} Tags`);
-        setStatus(fillStatus, `Filled: ${updated.join(", ")}!`, "ok");
-      } catch (err) {
-        setStatus(fillStatus, err.message, "err");
-      }
-    });
-
-    // Init
-    loadInputsFromBrief(brief);
-    renderCatalogList();
-    generatePreview();
-    refreshStepBadge();
-
-    (async () => {
-      savedDirHandle = await loadDirHandle();
-      if (savedDirHandle) $("#mua-f-dir").textContent = `${savedDirHandle.name} (saved)`;
-      const activePipe = loadPipeline();
-      if (activePipe?.active && getRouteStage() !== "step1_publish") {
-        panel.classList.add("open");
-        switchTab("auto");
-        await sleep(1000);
-        runPipeline(false);
-      }
-    })();
-
-    setInterval(() => {
-      if (panel.classList.contains("open")) refreshStepBadge();
-    }, 1000);
+    restorePanelPosition(root);
+    setupPanelDrag(root, head);
+    switchTab("studio");
+    updateStepPill();
   }
 
-  function syncVisibility() {
-    const onEditor = /\/my\/models\/(publish|drafts\/[^/]+\/(edit|createPrintProfile)|upload|[^/]+\/edit)/i.test(
-      location.pathname
-    );
-    const existing = document.getElementById(ROOT_ID);
-    if (onEditor) {
-      if (!existing) mountUI();
-      else existing.style.display = "";
-    } else if (existing) {
-      existing.style.display = "none";
-    }
+  // --- Bootstrap, SPA Route Watcher & Auto-Resume ---
+  function shouldMountOnPage() {
+    const p = window.location.pathname || "";
+    return /\/my\/creator-center\/(?:upload|publish-manage)/i.test(p) || /\/my\/models\//i.test(p);
   }
 
-  syncVisibility();
-  setInterval(syncVisibility, 1000);
+  function hookHistoryRouteChanges(onChange) {
+    const origPush = window.history.pushState;
+    const origReplace = window.history.replaceState;
+    if (typeof origPush === "function") {
+      window.history.pushState = function (...args) {
+        const ret = origPush.apply(this, args);
+        setTimeout(onChange, 120);
+        return ret;
+      };
+    }
+    if (typeof origReplace === "function") {
+      window.history.replaceState = function (...args) {
+        const ret = origReplace.apply(this, args);
+        setTimeout(onChange, 120);
+        return ret;
+      };
+    }
+    window.addEventListener("popstate", () => setTimeout(onChange, 120));
+  }
+
+  function bootMuaV4() {
+    if (!shouldMountOnPage()) return;
+    mountUI();
+    updateStepPill();
+    hookHistoryRouteChanges(() => {
+      updateStepPill();
+      reclampPanelIfPositioned(uiState && uiState.root);
+    });
+    setInterval(updateStepPill, 2000);
+    refreshStudioPane(true);
+    setTimeout(() => {
+      resumePipelineIfActive(appendLog).catch((e) => appendLog(`Resume error: ${e.message}`));
+    }, 800);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bootMuaV4, { once: true });
+  } else {
+    bootMuaV4();
+  }
 })();

@@ -685,5 +685,59 @@ class TestBridgeScannerAndPipeline(unittest.TestCase):
                 )
 
 
+class TestUiPanelAndBundle(unittest.TestCase):
+    """Contract and quality checks for src/10..12 and compiled bundle."""
+
+    def test_ui_drag_tabs_and_defaults(self) -> None:
+        panel = (SRC_DIR / "11_ui_panel.js").read_text(encoding="utf-8")
+        main = (SRC_DIR / "12_main.js").read_text(encoding="utf-8")
+        for token in (
+            "clampPanelPosition",
+            "applyPanelPosition",
+            "restorePanelPosition",
+            "resetPanelPosition",
+            "captureHeaderPointer",
+            "setupPanelDrag",
+            "STORE_KEYS.panelPos",
+            "Studio Queue",
+            "Folder",
+            "Catalog",
+            "Brief",
+            "Tags",
+            "Fill",
+            "Save Draft",
+            "Publish",
+            "Run 1 Next",
+            "Auto-Drain",
+            "MAX_V3_TAGS",
+        ):
+            self.assertIn(token, panel, f"Missing UI token: {token}")
+        self.assertIn("resumePipelineIfActive", main)
+        self.assertIn("bootMuaV4", main)
+
+    def test_ui_and_main_function_lengths_and_safety(self) -> None:
+        for fname in ("10_styles.js", "11_ui_panel.js", "12_main.js"):
+            code = (SRC_DIR / fname).read_text(encoding="utf-8")
+            for banned in ("innerHTML", "eval(", "new Function", "instanceof"):
+                self.assertNotIn(banned, code, f"Banned token {banned!r} in {fname}")
+            funcs = _measure_js_functions(code)
+            self.assertTrue(funcs, f"No functions parsed in {fname}")
+            for fn_name, count in funcs:
+                self.assertLess(
+                    count, 50, f"{fname}:{fn_name} is {count} lines (must be < 50)"
+                )
+
+    def test_compiled_bundle_matches_src(self) -> None:
+        import build
+
+        bundle_path = REPO_ROOT / "makerworld-upload-assistant.user.js"
+        self.assertTrue(bundle_path.is_file(), "Compiled bundle missing")
+        self.assertEqual(
+            bundle_path.read_bytes(),
+            build.build_bundle(REPO_ROOT).encode("utf-8"),
+            "Bundle out of date; run python build.py",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
