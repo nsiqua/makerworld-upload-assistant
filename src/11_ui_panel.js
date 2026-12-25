@@ -207,6 +207,33 @@
     reclampPanelIfPositioned(uiState.root);
   }
 
+  function buildStudioDraftRow(d) {
+    const row = makeEl("div", "mua-item");
+    row.appendChild(makeEl("span", "", d.slug));
+    const right = makeEl("div", "mua-row");
+    if (d.mw_url && d.mw_url.startsWith("https://makerworld.com/")) {
+      const a = makeEl("a", "mua-link", d.mw_draft_id ? `Draft #${d.mw_draft_id}` : "Open");
+      a.href = d.mw_url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      right.appendChild(a);
+    }
+    const reqBtn = makeBtn("Re-queue", "", async () => {
+      reqBtn.disabled = true;
+      try {
+        await resetStudioMwStatus(d.slug);
+        appendLog(`Re-queued '${d.slug}' to Ready.`);
+        await refreshStudioPane(false);
+      } catch (e) {
+        appendLog(`Re-queue error: ${e.message}`);
+        reqBtn.disabled = false;
+      }
+    });
+    right.appendChild(reqBtn);
+    row.appendChild(right);
+    return row;
+  }
+
   function renderStudioQueueItems(queueData) {
     clearChildren(uiState.studioReadyList);
     clearChildren(uiState.studioDraftList);
@@ -235,18 +262,7 @@
       row.append(info, upBtn);
       uiState.studioReadyList.appendChild(row);
     }
-    for (const d of drafts) {
-      const row = makeEl("div", "mua-item");
-      row.appendChild(makeEl("span", "", d.slug));
-      if (d.mw_url && d.mw_url.startsWith("https://makerworld.com/")) {
-        const a = makeEl("a", "mua-link", d.mw_draft_id ? `Draft #${d.mw_draft_id}` : "Open");
-        a.href = d.mw_url;
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        row.appendChild(a);
-      }
-      uiState.studioDraftList.appendChild(row);
-    }
+    for (const d of drafts) uiState.studioDraftList.appendChild(buildStudioDraftRow(d));
   }
 
   async function refreshStudioPane(autoSwitch = false) {
@@ -269,13 +285,28 @@
     }
   }
 
+  function buildStudioSyncBtn() {
+    const syncBtn = makeBtn("Sync MW", "", async () => {
+      syncBtn.disabled = true;
+      try {
+        await syncStudioDraftsWithMakerWorld(appendLog, { verbose: true });
+        await refreshStudioPane(false);
+      } finally {
+        syncBtn.disabled = false;
+      }
+    });
+    return syncBtn;
+  }
+
   function buildStudioPane() {
     const pane = makeEl("div", "mua-col");
     const status = makeEl("div", "mua-muted", "Studio: Checking...");
     const refreshBtn = makeBtn("Refresh", "", () => refreshStudioPane(false));
+    const topBtns = makeEl("div", "mua-row");
+    topBtns.append(buildStudioSyncBtn(), refreshBtn);
     const topRow = makeEl("div", "mua-row");
     topRow.style.justifyContent = "space-between";
-    topRow.append(status, refreshBtn);
+    topRow.append(status, topBtns);
 
     const actions = makeEl("div", "mua-row");
     const run1 = makeBtn("Run 1 Next", "primary", async () => {
@@ -640,7 +671,7 @@
     const head = makeEl("div", "mua-head");
     const left = makeEl("div", "mua-row");
     const stepPill = makeEl("span", "mua-step", "Idle");
-    left.append(makeEl("span", "mua-head-title", "MUA v4.0.3"), stepPill);
+    left.append(makeEl("span", "mua-head-title", "MUA v4.1.0"), stepPill);
     const collapseBtn = makeBtn("-", "", () => {
       const hidden = body.classList.toggle("mua-hidden");
       tabBar.classList.toggle("mua-hidden", hidden);

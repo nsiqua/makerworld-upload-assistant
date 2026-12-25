@@ -41,16 +41,28 @@
     window.addEventListener("popstate", () => setTimeout(onChange, 120));
   }
 
+  function runBackgroundMwSync() {
+    syncStudioDraftsWithMakerWorld(appendLog, { verbose: false })
+      .then((tally) => {
+        if (tally && tally.published + tally.reset + tally.failed > 0) {
+          refreshStudioPane(false);
+        }
+      })
+      .catch(() => {});
+  }
+
   function bootMuaV4() {
     if (!shouldMountOnPage()) return;
     mountUI();
     updateStepPill();
+    installManualPublishObserver(appendLog);
     hookHistoryRouteChanges(() => {
       updateStepPill();
       reclampPanelIfPositioned(uiState && uiState.root);
+      if (getRouteStage() === "publish_manage") runBackgroundMwSync();
     });
     setInterval(updateStepPill, 2000);
-    refreshStudioPane(true);
+    refreshStudioPane(true).then(() => runBackgroundMwSync());
     setTimeout(() => {
       resumePipelineIfActive(appendLog).catch((e) => appendLog(`Resume error: ${e.message}`));
     }, 800);

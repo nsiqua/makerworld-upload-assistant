@@ -225,7 +225,7 @@ class TestBuildAndHeader(unittest.TestCase):
         bundle_b = build.build_bundle(REPO_ROOT)
         self.assertEqual(bundle_a, bundle_b)
         self.assertTrue(bundle_a.startswith("// ==UserScript==\n"))
-        self.assertIn("@version      4.0.3", bundle_a)
+        self.assertIn("@version      4.1.0", bundle_a)
         for directive in (
             "@name         MakerWorld Model Upload Assistant",
             "@namespace    mw-pet-urn-tag-studio",
@@ -776,6 +776,58 @@ class TestUiPanelAndBundle(unittest.TestCase):
             self.assertIn(token, panel, f"Missing UI token: {token}")
         self.assertIn("resumePipelineIfActive", main)
         self.assertIn("bootMuaV4", main)
+
+    def test_mw_sync_module_and_ui_controls(self) -> None:
+        bridge = (SRC_DIR / "07_studio_bridge.js").read_text(encoding="utf-8")
+        self.assertIn("function resetStudioMwStatus", bridge)
+        self.assertIn("/reset", bridge)
+        self.assertIn('MUA_CLIENT_VERSION = "4.1.0"', bridge)
+
+        sync_path = SRC_DIR / "09_mw_sync.js"
+        self.assertTrue(sync_path.is_file(), "src/09_mw_sync.js missing")
+        sync_code = sync_path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(sync_code.splitlines(), start=1):
+            self.assertLessEqual(
+                len(line), 100, f"09_mw_sync.js:{lineno} exceeds 100 chars ({len(line)})"
+            )
+        for banned in ("innerHTML", "eval(", "new Function", "instanceof"):
+            self.assertNotIn(banned, sync_code, f"Banned token {banned!r} in 09_mw_sync.js")
+        for fn_name, count in _measure_js_functions(sync_code):
+            self.assertLess(
+                count, 50, f"09_mw_sync.js:{fn_name} is {count} lines (must be < 50)"
+            )
+        for token in (
+            "function getNextBuildId",
+            "function fetchPublishManagePage",
+            "function fetchMakerWorldPublishSnapshot",
+            "function syncStudioDraftsWithMakerWorld",
+            "function installManualPublishObserver",
+            "/_next/data/",
+            "__NEXT_DATA__",
+            "allTabsComplete",
+            "resetStudioMwStatus",
+            "/models/",
+            "succeeded",
+            "verifying",
+            "scheduled",
+            "step4_publish",
+        ):
+            self.assertIn(token, sync_code, f"Missing sync token: {token!r}")
+
+        panel = (SRC_DIR / "11_ui_panel.js").read_text(encoding="utf-8")
+        for token in (
+            "MUA v4.1.0",
+            "Sync MW",
+            "Re-queue",
+            "syncStudioDraftsWithMakerWorld",
+            "resetStudioMwStatus",
+        ):
+            self.assertIn(token, panel, f"Missing UI sync token: {token!r}")
+
+        main = (SRC_DIR / "12_main.js").read_text(encoding="utf-8")
+        self.assertIn("installManualPublishObserver", main)
+        self.assertIn("syncStudioDraftsWithMakerWorld", main)
+        self.assertIn("publish_manage", main)
 
     def test_ui_and_main_function_lengths_and_safety(self) -> None:
         for fname in ("10_styles.js", "11_ui_panel.js", "12_main.js"):

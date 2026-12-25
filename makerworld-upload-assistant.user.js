@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MakerWorld Model Upload Assistant
 // @namespace    mw-pet-urn-tag-studio
-// @version      4.0.3
+// @version      4.1.0
 // @description  Creator Center v3 uploader for Studio Doorbell Covers and Pet Memorial Urns.
 // @match        https://makerworld.com/*
 // @grant        GM_xmlhttpRequest
@@ -2523,7 +2523,7 @@ const STORE_KEYS = {
 
   // --- Studio Publish Bridge Client (http://127.0.0.1:8010/api/mw/*) ---
   const MW_URL_PREFIX = "https://makerworld.com/";
-  const MUA_CLIENT_VERSION = "4.0.3";
+  const MUA_CLIENT_VERSION = "4.1.0";
 
   function buildStudioUrl(path) {
     const raw = String(path || "");
@@ -2621,6 +2621,12 @@ const STORE_KEYS = {
     } catch {
       return null;
     }
+  }
+
+  function resetStudioMwStatus(slug) {
+    if (!slug) return Promise.resolve(null);
+    const path = `/api/mw/${encodeURIComponent(String(slug))}/reset`;
+    return studioFetch("POST", path, { json: {} });
   }
 
   function guessMimeType(filename) {
@@ -2926,6 +2932,250 @@ const STORE_KEYS = {
       return buildPayloadFromListing(scanned.listing, files, "folder_listing", slug);
     }
     return buildUrnPayloadFromFolder(scanned, brief, catalog);
+  }
+
+  // --- MakerWorld Publish Manager <-> Studio Reconciliation & Manual Publish Watch ---
+  const MW_SYNC_TABS = ["draft", "succeeded", "verifying", "scheduled", "failed"];
+  const MW_PUBLISHED_TABS = ["succeeded", "verifying", "scheduled"];
+  const MW_SYNC_PAGE_SIZE = 50;
+  const MW_SYNC_MAX_PAGES = 20;
+  let mwSyncInFlight = false;
+  let manualPubHooked = false;
+
+  function getMakerWorldLocale() {
+    const match = /^\/([^/]+)\/my\//i.exec(String(window.location.pathname || ""));
+    return match && match[1] ? match[1] : "en";
+  }
+
+  function getNextBuildId() {
+    try {
+      const node = document.getElementById("__NEXT_DATA__");
+      if (!node || !node.textContent) return "";
+      const parsed = JSON.parse(node.textContent);
+      return parsed && typeof parsed.buildId === "string" ? parsed.buildId : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function extractPagePropsFromHtml(html) {
+    const re = /<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i;
+    const hit = re.exec(String(html || ""));
+    if (!hit) return null;
+    try {
+      const parsed = JSON.parse(hit[1]);
+      return parsed && parsed.props && parsed.props.pageProps ? parsed.props.pageProps : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function buildPublishManageQuery(tab, page, size) {
+    const params = [];
+    if (tab && tab !== "succeeded") params.push(`tab=${encodeURIComponent(tab)}`);
+    params.push(`page=${Number(page) || 1}`);
+    params.push(`size=${Number(size) || MW_SYNC_PAGE_SIZE}`);
+    return `?${params.join("&")}`;
+  }
+
+  function isValidPublishManageProps(props) {
+    return Boolean(props && props.counts && typeof props.counts === "object" &&
+      Array.isArray(props.items));
+  }
+
+  async function fetchPublishManagePage(tab, page = 1, size = MW_SYNC_PAGE_SIZE) {
+    const locale = getMakerWorldLocale();
+    const qs = buildPublishManageQuery(tab, page, size);
+    const buildId = getNextBuildId();
+    if (buildId) {
+      const dataUrl = `/_next/data/${encodeURIComponent(buildId)}` +
+        `/${encodeURIComponent(locale)}/my/creator-center/publish-manage.json${qs}`;
+      try {
+        const res = await fetch(dataUrl, { credentials: "include" });
+        if (res.ok) {
+          const json = await res.json();
+          if (json && isValidPublishManageProps(json.pageProps)) return json.pageProps;
+        }
+      } catch {}
+    }
+    const htmlUrl = `/${encodeURIComponent(locale)}/my/creator-center/publish-manage${qs}`;
+    const htmlRes = await fetch(htmlUrl, { credentials: "include" });
+    if (!htmlRes.ok) throw new Error(`Publish Manager HTTP ${htmlRes.status}`);
+    const props = extractPagePropsFromHtml(await htmlRes.text());
+    if (!isValidPublishManageProps(props)) {
+      throw new Error("MakerWorld Publish Manager data unavailable");
+    }
+    return props;
+  }
+
+  function hasValidCountsObject(counts) {
+    for (const tab of MW_SYNC_TABS) {
+      const val = Number(counts[tab]);
+      if (!Number.isFinite(val) || val < 0) return false;
+    }
+    return true;
+  }
+
+  async function fetchAllItemsForTab(tab, expectedCount, firstProps) {
+    if (expectedCount <= 0) return { items: [], complete: true };
+    const byKey = new Map();
+    const addBatch = (arr) => {
+      for (const it of Array.isArray(arr) ? arr : []) {
+        if (!it || typeof it !== "object") continue;
+        const key = String(it.draftId || it.designId || "");
+        if (key && !byKey.has(key)) byKey.set(key, it);
+      }
+    };
+    let page = 1;
+    let curProps = firstProps || await fetchPublishManagePage(tab, 1, MW_SYNC_PAGE_SIZE);
+    addBatch(curProps.items);
+    while (byKey.size < expectedCount && page < MW_SYNC_MAX_PAGES) {
+      if (!Array.isArray(curProps.items) || !curProps.items.length) break;
+      page += 1;
+      curProps = await fetchPublishManagePage(tab, page, MW_SYNC_PAGE_SIZE);
+      const prevSize = byKey.size;
+      addBatch(curProps.items);
+      if (byKey.size === prevSize) break;
+    }
+    const items = [...byKey.values()];
+    return { items, complete: items.length >= expectedCount };
+  }
+
+  function indexSnapshotTab(tab, items, draftIds, publishedMap, failedMap) {
+    for (const it of items) {
+      const did = String(it.draftId || "").trim();
+      if (!did) continue;
+      if (tab === "draft") {
+        draftIds.add(did);
+      } else if (MW_PUBLISHED_TABS.includes(tab)) {
+        const designId = it.designId ? String(it.designId).trim() : "";
+        publishedMap.set(did, { tab, designId, title: String(it.title || "") });
+      } else if (tab === "failed") {
+        failedMap.set(did, { desc: String(it.resultDesc || "MakerWorld publish failed") });
+      }
+    }
+  }
+
+  async function fetchMakerWorldPublishSnapshot() {
+    const firstDraft = await fetchPublishManagePage("draft", 1, MW_SYNC_PAGE_SIZE);
+    const counts = firstDraft.counts;
+    if (!hasValidCountsObject(counts)) {
+      throw new Error("MakerWorld Publish Manager counts incomplete");
+    }
+    const draftIds = new Set();
+    const publishedMap = new Map();
+    const failedMap = new Map();
+    let allTabsComplete = true;
+    for (const tab of MW_SYNC_TABS) {
+      const expected = Number(counts[tab]) || 0;
+      const reuse = tab === "draft" ? firstDraft : null;
+      const res = await fetchAllItemsForTab(tab, expected, reuse);
+      if (!res.complete) allTabsComplete = false;
+      indexSnapshotTab(tab, res.items, draftIds, publishedMap, failedMap);
+    }
+    return { counts, draftIds, publishedMap, failedMap, allTabsComplete };
+  }
+
+  async function reconcileOneStudioDraft(draft, snap, locale, logFn) {
+    const slug = String(draft && draft.slug ? draft.slug : "").trim();
+    const did = String(draft && draft.mw_draft_id ? draft.mw_draft_id : "").trim();
+    if (!slug || !did) return "skip";
+    if (snap.publishedMap.has(did)) {
+      const info = snap.publishedMap.get(did);
+      const url = info.designId
+        ? `https://makerworld.com/${locale}/models/${info.designId}`
+        : String(draft.mw_url || "");
+      await reportStudioMwStatus(slug, { status: "PUBLISHED", draft_id: did, url });
+      if (logFn) logFn(`Sync MW: '${slug}' -> PUBLISHED (${info.tab}).`);
+      return "published";
+    }
+    if (snap.draftIds.has(did)) return "kept";
+    if (snap.failedMap.has(did)) {
+      const info = snap.failedMap.get(did);
+      await reportStudioMwStatus(slug, { status: "FAILED", draft_id: did, error: info.desc });
+      if (logFn) logFn(`Sync MW: '${slug}' -> FAILED.`);
+      return "failed";
+    }
+    if (snap.allTabsComplete) {
+      await resetStudioMwStatus(slug);
+      if (logFn) logFn(`Sync MW: '${slug}' draft #${did} deleted on MW -> Re-queued.`);
+      return "reset";
+    }
+    return "skip";
+  }
+
+  async function syncStudioDraftsWithMakerWorld(logFn, opts = {}) {
+    if (mwSyncInFlight || isPipelineRunning()) return null;
+    mwSyncInFlight = true;
+    try {
+      const q = await fetchStudioQueue();
+      const drafts = Array.isArray(q && q.drafts) ? q.drafts : [];
+      if (!drafts.length) {
+        if (opts.verbose && logFn) logFn("Sync MW: no Studio drafts to reconcile.");
+        return { checked: 0, published: 0, reset: 0, failed: 0 };
+      }
+      const snap = await fetchMakerWorldPublishSnapshot();
+      const locale = getMakerWorldLocale();
+      const tally = { checked: drafts.length, published: 0, reset: 0, failed: 0 };
+      for (const draft of drafts) {
+        const outcome = await reconcileOneStudioDraft(draft, snap, locale, logFn);
+        if (outcome === "published" || outcome === "reset" || outcome === "failed") {
+          tally[outcome] += 1;
+        }
+      }
+      const changed = tally.published + tally.reset + tally.failed;
+      if (logFn && (changed > 0 || opts.verbose)) {
+        logFn(
+          `Sync MW: checked ${tally.checked} | pub ${tally.published} | ` +
+          `re-queued ${tally.reset} | failed ${tally.failed}`
+        );
+      }
+      return tally;
+    } catch (err) {
+      if (opts.verbose && logFn) logFn(`Sync MW error: ${err.message}`);
+      return null;
+    } finally {
+      mwSyncInFlight = false;
+    }
+  }
+
+  async function watchManualPublishForDraft(draftId, logFn) {
+    const did = String(draftId || "").trim();
+    if (!did) return;
+    const q = await fetchStudioQueue();
+    const drafts = Array.isArray(q && q.drafts) ? q.drafts : [];
+    const match = drafts.find((d) => String(d.mw_draft_id || "") === did);
+    if (!match || !match.slug) return;
+    const confirmed = await waitUntil(
+      () => getRouteStage(window.location.pathname) !== "step4_publish" ||
+        pageContainsText(/published|submitted|under review/i),
+      { timeoutMs: 45000, intervalMs: 400, optional: true }
+    );
+    if (!confirmed) return;
+    await sleep(600);
+    const tally = await syncStudioDraftsWithMakerWorld(logFn, { verbose: false });
+    if (!tally || !tally.published) {
+      await reportStudioMwStatus(match.slug, { status: "PUBLISHED", draft_id: did });
+      if (logFn) logFn(`Detected manual Publish for '${match.slug}'.`);
+    }
+    if (typeof refreshStudioPane === "function") await refreshStudioPane(false);
+  }
+
+  function installManualPublishObserver(logFn) {
+    if (manualPubHooked) return;
+    manualPubHooked = true;
+    document.addEventListener("click", (ev) => {
+      if (isPipelineRunning() || getRouteStage() !== "step4_publish") return;
+      const target = ev.target && ev.target.closest
+        ? ev.target.closest('button, [role="button"]')
+        : null;
+      if (!target || isOwnUi(target)) return;
+      const label = (target.innerText || target.textContent || "").trim();
+      if (!/^\s*publish\s*$/i.test(label)) return;
+      const draftId = extractDraftIdFromUrl();
+      if (!draftId) return;
+      watchManualPublishForDraft(draftId, logFn).catch(() => {});
+    }, true);
   }
 
   // --- Persistent Cross-Step Pipeline Runner (Studio Bridge & Local Folder) ---
@@ -3450,6 +3700,33 @@ const STORE_KEYS = {
     reclampPanelIfPositioned(uiState.root);
   }
 
+  function buildStudioDraftRow(d) {
+    const row = makeEl("div", "mua-item");
+    row.appendChild(makeEl("span", "", d.slug));
+    const right = makeEl("div", "mua-row");
+    if (d.mw_url && d.mw_url.startsWith("https://makerworld.com/")) {
+      const a = makeEl("a", "mua-link", d.mw_draft_id ? `Draft #${d.mw_draft_id}` : "Open");
+      a.href = d.mw_url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      right.appendChild(a);
+    }
+    const reqBtn = makeBtn("Re-queue", "", async () => {
+      reqBtn.disabled = true;
+      try {
+        await resetStudioMwStatus(d.slug);
+        appendLog(`Re-queued '${d.slug}' to Ready.`);
+        await refreshStudioPane(false);
+      } catch (e) {
+        appendLog(`Re-queue error: ${e.message}`);
+        reqBtn.disabled = false;
+      }
+    });
+    right.appendChild(reqBtn);
+    row.appendChild(right);
+    return row;
+  }
+
   function renderStudioQueueItems(queueData) {
     clearChildren(uiState.studioReadyList);
     clearChildren(uiState.studioDraftList);
@@ -3478,18 +3755,7 @@ const STORE_KEYS = {
       row.append(info, upBtn);
       uiState.studioReadyList.appendChild(row);
     }
-    for (const d of drafts) {
-      const row = makeEl("div", "mua-item");
-      row.appendChild(makeEl("span", "", d.slug));
-      if (d.mw_url && d.mw_url.startsWith("https://makerworld.com/")) {
-        const a = makeEl("a", "mua-link", d.mw_draft_id ? `Draft #${d.mw_draft_id}` : "Open");
-        a.href = d.mw_url;
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        row.appendChild(a);
-      }
-      uiState.studioDraftList.appendChild(row);
-    }
+    for (const d of drafts) uiState.studioDraftList.appendChild(buildStudioDraftRow(d));
   }
 
   async function refreshStudioPane(autoSwitch = false) {
@@ -3512,13 +3778,28 @@ const STORE_KEYS = {
     }
   }
 
+  function buildStudioSyncBtn() {
+    const syncBtn = makeBtn("Sync MW", "", async () => {
+      syncBtn.disabled = true;
+      try {
+        await syncStudioDraftsWithMakerWorld(appendLog, { verbose: true });
+        await refreshStudioPane(false);
+      } finally {
+        syncBtn.disabled = false;
+      }
+    });
+    return syncBtn;
+  }
+
   function buildStudioPane() {
     const pane = makeEl("div", "mua-col");
     const status = makeEl("div", "mua-muted", "Studio: Checking...");
     const refreshBtn = makeBtn("Refresh", "", () => refreshStudioPane(false));
+    const topBtns = makeEl("div", "mua-row");
+    topBtns.append(buildStudioSyncBtn(), refreshBtn);
     const topRow = makeEl("div", "mua-row");
     topRow.style.justifyContent = "space-between";
-    topRow.append(status, refreshBtn);
+    topRow.append(status, topBtns);
 
     const actions = makeEl("div", "mua-row");
     const run1 = makeBtn("Run 1 Next", "primary", async () => {
@@ -3883,7 +4164,7 @@ const STORE_KEYS = {
     const head = makeEl("div", "mua-head");
     const left = makeEl("div", "mua-row");
     const stepPill = makeEl("span", "mua-step", "Idle");
-    left.append(makeEl("span", "mua-head-title", "MUA v4.0.3"), stepPill);
+    left.append(makeEl("span", "mua-head-title", "MUA v4.1.0"), stepPill);
     const collapseBtn = makeBtn("-", "", () => {
       const hidden = body.classList.toggle("mua-hidden");
       tabBar.classList.toggle("mua-hidden", hidden);
@@ -3964,16 +4245,28 @@ const STORE_KEYS = {
     window.addEventListener("popstate", () => setTimeout(onChange, 120));
   }
 
+  function runBackgroundMwSync() {
+    syncStudioDraftsWithMakerWorld(appendLog, { verbose: false })
+      .then((tally) => {
+        if (tally && tally.published + tally.reset + tally.failed > 0) {
+          refreshStudioPane(false);
+        }
+      })
+      .catch(() => {});
+  }
+
   function bootMuaV4() {
     if (!shouldMountOnPage()) return;
     mountUI();
     updateStepPill();
+    installManualPublishObserver(appendLog);
     hookHistoryRouteChanges(() => {
       updateStepPill();
       reclampPanelIfPositioned(uiState && uiState.root);
+      if (getRouteStage() === "publish_manage") runBackgroundMwSync();
     });
     setInterval(updateStepPill, 2000);
-    refreshStudioPane(true);
+    refreshStudioPane(true).then(() => runBackgroundMwSync());
     setTimeout(() => {
       resumePipelineIfActive(appendLog).catch((e) => appendLog(`Resume error: ${e.message}`));
     }, 800);
