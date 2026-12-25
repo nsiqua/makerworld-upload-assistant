@@ -4,23 +4,40 @@
     return /\/my\/creator-center\/(?:upload|publish-manage)/i.test(p) || /\/my\/models\//i.test(p);
   }
 
+  function patchHistoryObj(hist, onChange) {
+    if (!hist) return;
+    try {
+      const origPush = hist.pushState;
+      const origReplace = hist.replaceState;
+      if (typeof origPush === "function") {
+        hist.pushState = function (...args) {
+          const ret = origPush.apply(this, args);
+          setTimeout(onChange, 120);
+          return ret;
+        };
+      }
+      if (typeof origReplace === "function") {
+        hist.replaceState = function (...args) {
+          const ret = origReplace.apply(this, args);
+          setTimeout(onChange, 120);
+          return ret;
+        };
+      }
+    } catch {}
+  }
+
   function hookHistoryRouteChanges(onChange) {
-    const origPush = window.history.pushState;
-    const origReplace = window.history.replaceState;
-    if (typeof origPush === "function") {
-      window.history.pushState = function (...args) {
-        const ret = origPush.apply(this, args);
-        setTimeout(onChange, 120);
-        return ret;
-      };
-    }
-    if (typeof origReplace === "function") {
-      window.history.replaceState = function (...args) {
-        const ret = origReplace.apply(this, args);
-        setTimeout(onChange, 120);
-        return ret;
-      };
-    }
+    patchHistoryObj(window.history, onChange);
+    try {
+      if (
+        typeof unsafeWindow !== "undefined" &&
+        unsafeWindow &&
+        unsafeWindow.history &&
+        unsafeWindow.history !== window.history
+      ) {
+        patchHistoryObj(unsafeWindow.history, onChange);
+      }
+    } catch {}
     window.addEventListener("popstate", () => setTimeout(onChange, 120));
   }
 

@@ -225,7 +225,7 @@ class TestBuildAndHeader(unittest.TestCase):
         bundle_b = build.build_bundle(REPO_ROOT)
         self.assertEqual(bundle_a, bundle_b)
         self.assertTrue(bundle_a.startswith("// ==UserScript==\n"))
-        self.assertIn("@version      4.0.1", bundle_a)
+        self.assertIn("@version      4.0.2", bundle_a)
         for directive in (
             "@name         MakerWorld Model Upload Assistant",
             "@namespace    mw-pet-urn-tag-studio",
@@ -233,6 +233,7 @@ class TestBuildAndHeader(unittest.TestCase):
             "@grant        GM_xmlhttpRequest",
             "@grant        GM_getValue",
             "@grant        GM_setValue",
+            "@grant        unsafeWindow",
             "@connect      127.0.0.1",
             "@connect      localhost",
         ):
@@ -518,6 +519,31 @@ class TestV3DomAndSteps(unittest.TestCase):
         self.assertTrue(tag_re.match("doorbell(884)"))
         self.assertTrue(tag_re.match("doorbell"))
         self.assertFalse(tag_re.match("doorbell mount"))
+
+    def test_v4_0_2_live_dom_fixes(self) -> None:
+        dom_text = (SRC_DIR / "05_v3_dom.js").read_text(encoding="utf-8")
+        steps_text = (SRC_DIR / "06_v3_steps.js").read_text(encoding="utf-8")
+        self.assertIn("function setCKEditorHtml", dom_text)
+        self.assertIn("ClipboardEvent", dom_text)
+        self.assertIn("function getV3TagCount", dom_text)
+        self.assertIn("isDisabledEl(input)", dom_text)
+        self.assertIn("'.MuiDrawer-paper, [role=\"dialog\"]", dom_text)
+        self.assertNotIn("semi-sidesheet, aside", dom_text)
+        self.assertIn("BOM_MULTIPACK_RE", dom_text)
+        self.assertIn("function collectCascaderRowsForSku", dom_text)
+        self.assertIn("clickEl: spoolHit.lbl", dom_text)
+        self.assertIn("clickEl: refillHit.lbl", dom_text)
+        self.assertIn("variant: \"refill\"", dom_text)
+        self.assertIn("function selectExclusiveProgramCard", dom_text)
+        self.assertIn("aria-expanded", dom_text)
+        self.assertIn("function findVisibleTextMatch", dom_text)
+        self.assertIn('selector = "input"', dom_text)
+        self.assertIn("function findStep1SliceError", steps_text)
+        self.assertIn("failHits", steps_text)
+        self.assertIn("setCKEditorHtml(document", steps_text)
+        self.assertIn("setCKEditorHtml(drawer", steps_text)
+        self.assertIn("selectExclusiveProgramCard", steps_text)
+        self.assertIn("Share the story of this model", steps_text)
 
     def test_route_stage_and_draft_id_regexes(self) -> None:
         text = (SRC_DIR / "05_v3_dom.js").read_text(encoding="utf-8")

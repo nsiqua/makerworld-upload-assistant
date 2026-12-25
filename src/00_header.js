@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         MakerWorld Model Upload Assistant
 // @namespace    mw-pet-urn-tag-studio
-// @version      4.0.1
+// @version      4.0.2
 // @description  Creator Center v3 uploader for Studio Doorbell Covers and Pet Memorial Urns.
 // @match        https://makerworld.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        unsafeWindow
 // @connect      127.0.0.1
 // @connect      localhost
 // ==/UserScript==

@@ -24,6 +24,20 @@
   const NEXT_BTN_RE = /^\s*next(?:\s*→)?\s*$/i;
   const SLICE_FAIL_RE = /slice failed|failed to slice|upload failed/i;
 
+  function findStep1SliceError() {
+    const roots = [];
+    for (const alertEl of document.querySelectorAll('[role="alert"]')) {
+      if (!isOwnUi(alertEl) && isVisible(alertEl)) roots.push(alertEl);
+    }
+    const anchor = findSmallestMatchingElement(/model files/i, document);
+    let node = anchor;
+    for (let d = 0; d < 4 && node && node !== document.body; d++) {
+      node = node.parentElement;
+    }
+    if (node && node !== document.body && !isOwnUi(node)) roots.push(node);
+    return findVisibleTextMatch(SLICE_FAIL_RE, roots);
+  }
+
   function isStep1Sliced(file3mf) {
     if (!pageContainsText(/Sliced successfully/i)) return false;
     const name = file3mf && file3mf.name ? String(file3mf.name).trim() : "";
@@ -53,19 +67,25 @@
       await clickNextAndWaitStage("step2_info", ctx, 45000);
       return buildStepResult(ctx);
     }
-    if (!files.file3mf) throw new Error("Step 1 missing .3mf file");
+    if (!files.file3mf || !files.file3mf.size) throw new Error("Step 1 missing .3mf file");
     await reportStatus(ctx, { status: "UPLOADING" });
-    logStep(ctx, "Step 1/4: Injecting .3mf file...");
+    const kb = Math.round(files.file3mf.size / 1024);
+    logStep(ctx, `Step 1/4: Injecting ${files.file3mf.name} (${kb} KB)...`);
     const input = await waitUntil(
       () => findStep1FileInput(),
       { timeoutMs: 15000, label: "Step 1 file input not found", isAborted: ctx.isAborted }
     );
     injectFilesToInput(input, [files.file3mf]);
     logStep(ctx, "Step 1/4: Waiting for MakerWorld slicing to finish...");
+    let failHits = 0;
     await waitUntil(
       () => {
-        if (pageContainsText(SLICE_FAIL_RE)) {
-          throw new Error("MakerWorld .3mf slice/upload failed");
+        const errTxt = findStep1SliceError();
+        if (errTxt) {
+          failHits += 1;
+          if (failHits >= 2) throw new Error(`MakerWorld .3mf error: ${errTxt}`);
+        } else {
+          failHits = 0;
         }
         return Boolean(
           isStep1Sliced(files.file3mf) &&
@@ -88,6 +108,8 @@
     let node = anchor;
     for (let d = 0; d < 6 && node && node !== document.body; d++) {
       const txt = node.innerText || node.textContent || "";
+      const capBadge = /\(\s*(\d+)\s*\/\s*16\s*\)/.exec(txt);
+      if (capBadge) return Number(capBadge[1]);
       const badge = /\b(\d+)\s*\/\s*\d+\b/.exec(txt);
       if (badge) return Number(badge[1]);
       const imgs = node.querySelectorAll("img").length;
@@ -192,11 +214,11 @@
     }
     if (payload.category) await selectMuiCategory(payload.category, ctx.isAborted);
     if (payload.descriptionHtml) {
-      const editor = await waitUntil(
-        () => findScopedCKEditor(document),
+      const editorEl = await waitUntil(
+        () => findScopedCKEditorEl(document),
         { timeoutMs: 8000, optional: true, isAborted: ctx.isAborted }
       );
-      if (editor) editor.setData(payload.descriptionHtml);
+      if (editorEl) setCKEditorHtml(document, payload.descriptionHtml);
     }
     const tags = await resolveV3TagList(payload, ctx);
     await injectV3Tags(tags, (m) => logStep(ctx, m), ctx.isAborted);
@@ -268,8 +290,7 @@
     }
     await fillProfileDrawerImages(drawer, files, ctx);
     if (payload.profileDescriptionHtml) {
-      const editor = findScopedCKEditor(drawer);
-      if (editor) editor.setData(payload.profileDescriptionHtml);
+      setCKEditorHtml(drawer, payload.profileDescriptionHtml);
     }
     const saveBtn = await waitUntil(
       () => findButtonByText(/^\s*save\s*$/i, drawer, { enabledOnly: true }),
@@ -305,10 +326,10 @@
         { timeoutMs: 6000, intervalMs: 200, optional: true, isAborted: ctx.isAborted }
       );
     }
-    const radioRe = mode === "14d_exclusive"
-      ? /^14-Day Exclusive First Release/i
-      : /^Exclusive model\b/i;
-    selectRadioByLabel(radioRe, document);
+    await waitUntil(
+      () => selectExclusiveProgramCard(mode, document),
+      { timeoutMs: 5000, intervalMs: 200, optional: true, isAborted: ctx.isAborted }
+    );
     await sleep(200);
   }
 
@@ -316,7 +337,10 @@
     if (pub.linkCommunityPost && pub.communityPost) {
       toggleMuiSwitchByLabel(/Link a community post/i, true, document);
       const area = await waitUntil(
-        () => findControlNearLabel(/Link a community post/i, "textarea", document, 6),
+        () => findControlNearLabel(/Link a community post/i, "textarea", document, 6)
+          || findVisibleInputByPlaceholder(
+            /Share the story of this model/i, document, "textarea"
+          ),
         { timeoutMs: 5000, intervalMs: 200, optional: true, isAborted: ctx.isAborted }
       );
       if (area) setNativeInputValue(area, String(pub.communityPost).slice(0, MAX_POST_LEN));

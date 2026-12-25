@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         MakerWorld Model Upload Assistant
 // @namespace    mw-pet-urn-tag-studio
-// @version      4.0.1
+// @version      4.0.2
 // @description  Creator Center v3 uploader for Studio Doorbell Covers and Pet Memorial Urns.
 // @match        https://makerworld.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        unsafeWindow
 // @connect      127.0.0.1
 // @connect      localhost
 // ==/UserScript==
@@ -1475,6 +1476,7 @@ const STORE_KEYS = {
 
   const BOM_DEFAULT_SPOOL_RE = /filament\s*with\s*spool/i;
   const BOM_REFILL_RE = /refill/i;
+  const BOM_MULTIPACK_RE = /\b10\s*pack\b|\*\s*10\b/i;
 
   function isOwnUi(el) {
     return Boolean(el && el.closest && el.closest(`#${ROOT_ID}`));
@@ -1501,12 +1503,25 @@ const STORE_KEYS = {
     );
   }
 
-  function findVisibleInputByPlaceholder(subRe, scope) {
+  function findVisibleTextMatch(regex, roots) {
+    for (const el of Array.isArray(roots) ? roots : []) {
+      if (!el || !isVisible(el)) continue;
+      const txt = typeof el.innerText === "string" ? el.innerText : (el.textContent || "");
+      const hit = regex.exec(txt);
+      if (!hit) continue;
+      const start = Math.max(0, hit.index - 40);
+      const end = Math.min(txt.length, hit.index + hit[0].length + 80);
+      return txt.slice(start, end).replace(/\s+/g, " ").trim();
+    }
+    return "";
+  }
+
+  function findVisibleInputByPlaceholder(subRe, scope, selector = "input") {
     const root = scope || document;
-    for (const inp of root.querySelectorAll("input")) {
-      if (!isVisible(inp)) continue;
-      const ph = String(inp.getAttribute("placeholder") || inp.placeholder || "");
-      if (ph && subRe.test(ph)) return inp;
+    for (const el of root.querySelectorAll(selector || "input")) {
+      if (!isVisible(el)) continue;
+      const ph = String(el.getAttribute("placeholder") || el.placeholder || "");
+      if (ph && subRe.test(ph)) return el;
     }
     return null;
   }
@@ -1691,7 +1706,7 @@ const STORE_KEYS = {
 
   function findDrawerElement() {
     const candidates = document.querySelectorAll(
-      '[role="dialog"], .MuiDrawer-paper, [class*="drawer" i], .semi-sidesheet, aside'
+      '.MuiDrawer-paper, [role="dialog"], [class*="drawer" i], .semi-sidesheet'
     );
     for (const el of candidates) {
       if (!isVisible(el)) continue;
@@ -1714,18 +1729,45 @@ const STORE_KEYS = {
     return null;
   }
 
-  function findScopedCKEditor(scope) {
+  function findScopedCKEditorEl(scope) {
     const root = scope || document;
     const drawer = root === document ? findDrawerElement() : null;
-    const editables = root.querySelectorAll(".ck-editor__editable");
-    for (const el of editables) {
+    for (const el of root.querySelectorAll(".ck-editor__editable")) {
       if (!isVisible(el)) continue;
       if (drawer && drawer.contains(el)) continue;
-      if (el.ckeditorInstance && typeof el.ckeditorInstance.setData === "function") {
-        return el.ckeditorInstance;
-      }
+      return el;
     }
     return null;
+  }
+
+  function findScopedCKEditor(scope) {
+    const el = findScopedCKEditorEl(scope);
+    if (el && el.ckeditorInstance && typeof el.ckeditorInstance.setData === "function") {
+      return el.ckeditorInstance;
+    }
+    return null;
+  }
+
+  function setCKEditorHtml(scope, html) {
+    const content = String(html == null ? "" : html);
+    const inst = findScopedCKEditor(scope);
+    if (inst) {
+      inst.setData(content);
+      return true;
+    }
+    const el = findScopedCKEditorEl(scope);
+    if (!el) return false;
+    el.focus();
+    try {
+      document.execCommand("selectAll", false, null);
+    } catch {}
+    const dt = new DataTransfer();
+    dt.setData("text/html", content);
+    dt.setData("text/plain", content.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
+    el.dispatchEvent(new ClipboardEvent("paste", {
+      bubbles: true, cancelable: true, clipboardData: dt
+    }));
+    return true;
   }
 
   function findDialogByText(textRe) {
@@ -1811,6 +1853,14 @@ const STORE_KEYS = {
     return set;
   }
 
+  function getV3TagCount() {
+    const el = findSmallestMatchingElement(/tags\s*\(\s*\d+\s*\/\s*\d+\s*\)/i, document);
+    if (!el) return null;
+    const txt = el.innerText || el.textContent || "";
+    const match = /\(\s*(\d+)\s*\/\s*\d+\s*\)/.exec(txt);
+    return match ? Number(match[1]) : null;
+  }
+
   function dispatchEnterKey(el) {
     for (const type of ["keydown", "keypress", "keyup"]) {
       el.dispatchEvent(new KeyboardEvent(type, {
@@ -1822,15 +1872,15 @@ const STORE_KEYS = {
   async function injectSingleTag(input, tag, isAborted) {
     input.focus();
     setNativeInputValue(input, tag);
-    await sleep(200);
+    await waitUntil(
+      () => document.querySelector('[role="listbox"] [role="option"]'),
+      { timeoutMs: 1200, intervalMs: 150, optional: true, isAborted }
+    );
     if (isAborted && isAborted()) throw new Error("Aborted");
     const exactRe = new RegExp(`^\\s*${escapeRegExp(tag)}\\s*(?:\\(\\d+\\))?\\s*$`, "i");
     const opt = findMatchingListboxOption(exactRe);
-    if (opt) {
-      opt.click();
-    } else {
-      dispatchEnterKey(input);
-    }
+    if (opt) opt.click();
+    else dispatchEnterKey(input);
     await sleep(220);
   }
 
@@ -1843,15 +1893,19 @@ const STORE_KEYS = {
       { timeoutMs: 10000, label: "Tags input not found", isAborted }
     );
     const existing = getExistingTagTexts(document);
+    let count = getV3TagCount();
+    let cur = count === null ? existing.size : count;
     let added = 0;
     for (const tag of list) {
       if (isAborted && isAborted()) throw new Error("Aborted");
-      if (existing.size + added >= MAX_V3_TAGS) break;
+      if (isDisabledEl(input) || cur >= MAX_V3_TAGS) break;
       if (existing.has(tag.toLowerCase())) continue;
       await injectSingleTag(input, tag, isAborted);
       existing.add(tag.toLowerCase());
       added += 1;
-      if (logFn) logFn(`Tag added (${existing.size}/${MAX_V3_TAGS}): ${tag}`);
+      count = getV3TagCount();
+      cur = count === null ? cur + 1 : count;
+      if (logFn) logFn(`Tag added (${cur}/${MAX_V3_TAGS}): ${tag}`);
     }
     return added;
   }
@@ -1866,20 +1920,28 @@ const STORE_KEYS = {
     return null;
   }
 
-  function findMatchingCascaderOption(item) {
-    const codeRe = new RegExp(`\\b${escapeRegExp(item.code)}\\b`, "i");
-    const spoolRe = item.spoolRe || BOM_DEFAULT_SPOOL_RE;
-    const labels = document.querySelectorAll(".semi-cascader-option-label");
-    for (const lbl of labels) {
+  function collectCascaderRowsForSku(code) {
+    const codeRe = new RegExp(`\\(\\s*${escapeRegExp(code)}\\s*\\)`, "i");
+    const out = [];
+    for (const lbl of document.querySelectorAll(".semi-cascader-option-label")) {
       if (!isVisible(lbl)) continue;
       const row = lbl.closest(".semi-cascader-option") || lbl.parentElement || lbl;
       const txt = (row.innerText || row.textContent || "").trim();
-      if (!codeRe.test(txt)) continue;
-      if (BOM_REFILL_RE.test(txt)) continue;
-      if (!spoolRe.test(txt)) continue;
-      return row.querySelector('input[type="checkbox"], .semi-checkbox') || lbl;
+      if (!codeRe.test(txt) || BOM_MULTIPACK_RE.test(txt)) continue;
+      out.push({ row, lbl, txt });
     }
-    return null;
+    return out;
+  }
+
+  function findMatchingCascaderOption(item) {
+    // Prefer "Filament with spool"; fall back to Refill when absent (e.g. SKU 11500).
+    const rows = collectCascaderRowsForSku(item.code);
+    if (!rows.length) return null;
+    const spoolRe = item.spoolRe || BOM_DEFAULT_SPOOL_RE;
+    const spoolHit = rows.find((e) => !BOM_REFILL_RE.test(e.txt) && spoolRe.test(e.txt));
+    if (spoolHit) return { row: spoolHit.row, clickEl: spoolHit.lbl, variant: "spool" };
+    const refillHit = rows.find((e) => BOM_REFILL_RE.test(e.txt)) || rows[0];
+    return { row: refillHit.row, clickEl: refillHit.lbl, variant: "refill" };
   }
 
   function isElementChecked(target) {
@@ -1896,16 +1958,18 @@ const STORE_KEYS = {
     searchInput.click();
     searchInput.focus();
     setNativeInputValue(searchInput, String(item.code || "").trim());
-    const target = await waitUntil(
+    let match = await waitUntil(
       () => findMatchingCascaderOption(item),
       { timeoutMs: 6000, intervalMs: 200, optional: true, isAborted }
     );
-    if (!target) return false;
-    if (!isElementChecked(target)) {
-      target.click();
+    if (!match) return "";
+    await sleep(150);
+    match = findMatchingCascaderOption(item) || match;
+    if (!isElementChecked(match.row)) {
+      match.clickEl.click();
       await sleep(250);
     }
-    return true;
+    return match.variant;
   }
 
   function dedupeBomItems(bomList) {
@@ -1933,12 +1997,12 @@ const STORE_KEYS = {
     let matched = 0;
     for (const item of unique) {
       if (isAborted && isAborted()) throw new Error("Aborted");
-      const ok = await selectCascaderSku(item, isAborted);
-      if (ok) {
+      const variant = await selectCascaderSku(item, isAborted);
+      if (variant) {
         matched += 1;
-        if (logFn) logFn(`BOM selected: ${item.code} (${item.label || "spool"})`);
+        if (logFn) logFn(`BOM selected: ${item.code} (${variant})`);
       } else if (logFn) {
-        logFn(`BOM SKU not matched (Filament with spool): ${item.code}`);
+        logFn(`BOM SKU not matched: ${item.code}`);
       }
     }
     const confirmBtn = findButtonByText(/^\s*confirm\s*$/i, document, { enabledOnly: true });
@@ -1969,6 +2033,22 @@ const STORE_KEYS = {
       : Boolean(sw.checked);
     if (isChecked !== Boolean(wantChecked)) sw.click();
     return true;
+  }
+
+  function selectExclusiveProgramCard(mode, scope) {
+    const root = scope || document;
+    const targetRe = mode === "14d_exclusive"
+      ? /^14-Day Exclusive First Release\b/i
+      : /^Exclusive model\b/i;
+    for (const btn of root.querySelectorAll("button")) {
+      if (!isVisible(btn) || btn.hasAttribute("aria-expanded")) continue;
+      const txt = (btn.innerText || btn.textContent || "").trim();
+      if (txt && targetRe.test(txt)) {
+        btn.click();
+        return true;
+      }
+    }
+    return selectRadioByLabel(targetRe, root);
   }
 
   function selectRadioByLabel(labelRe, scope) {
@@ -2019,6 +2099,20 @@ const STORE_KEYS = {
   const NEXT_BTN_RE = /^\s*next(?:\s*→)?\s*$/i;
   const SLICE_FAIL_RE = /slice failed|failed to slice|upload failed/i;
 
+  function findStep1SliceError() {
+    const roots = [];
+    for (const alertEl of document.querySelectorAll('[role="alert"]')) {
+      if (!isOwnUi(alertEl) && isVisible(alertEl)) roots.push(alertEl);
+    }
+    const anchor = findSmallestMatchingElement(/model files/i, document);
+    let node = anchor;
+    for (let d = 0; d < 4 && node && node !== document.body; d++) {
+      node = node.parentElement;
+    }
+    if (node && node !== document.body && !isOwnUi(node)) roots.push(node);
+    return findVisibleTextMatch(SLICE_FAIL_RE, roots);
+  }
+
   function isStep1Sliced(file3mf) {
     if (!pageContainsText(/Sliced successfully/i)) return false;
     const name = file3mf && file3mf.name ? String(file3mf.name).trim() : "";
@@ -2048,19 +2142,25 @@ const STORE_KEYS = {
       await clickNextAndWaitStage("step2_info", ctx, 45000);
       return buildStepResult(ctx);
     }
-    if (!files.file3mf) throw new Error("Step 1 missing .3mf file");
+    if (!files.file3mf || !files.file3mf.size) throw new Error("Step 1 missing .3mf file");
     await reportStatus(ctx, { status: "UPLOADING" });
-    logStep(ctx, "Step 1/4: Injecting .3mf file...");
+    const kb = Math.round(files.file3mf.size / 1024);
+    logStep(ctx, `Step 1/4: Injecting ${files.file3mf.name} (${kb} KB)...`);
     const input = await waitUntil(
       () => findStep1FileInput(),
       { timeoutMs: 15000, label: "Step 1 file input not found", isAborted: ctx.isAborted }
     );
     injectFilesToInput(input, [files.file3mf]);
     logStep(ctx, "Step 1/4: Waiting for MakerWorld slicing to finish...");
+    let failHits = 0;
     await waitUntil(
       () => {
-        if (pageContainsText(SLICE_FAIL_RE)) {
-          throw new Error("MakerWorld .3mf slice/upload failed");
+        const errTxt = findStep1SliceError();
+        if (errTxt) {
+          failHits += 1;
+          if (failHits >= 2) throw new Error(`MakerWorld .3mf error: ${errTxt}`);
+        } else {
+          failHits = 0;
         }
         return Boolean(
           isStep1Sliced(files.file3mf) &&
@@ -2083,6 +2183,8 @@ const STORE_KEYS = {
     let node = anchor;
     for (let d = 0; d < 6 && node && node !== document.body; d++) {
       const txt = node.innerText || node.textContent || "";
+      const capBadge = /\(\s*(\d+)\s*\/\s*16\s*\)/.exec(txt);
+      if (capBadge) return Number(capBadge[1]);
       const badge = /\b(\d+)\s*\/\s*\d+\b/.exec(txt);
       if (badge) return Number(badge[1]);
       const imgs = node.querySelectorAll("img").length;
@@ -2187,11 +2289,11 @@ const STORE_KEYS = {
     }
     if (payload.category) await selectMuiCategory(payload.category, ctx.isAborted);
     if (payload.descriptionHtml) {
-      const editor = await waitUntil(
-        () => findScopedCKEditor(document),
+      const editorEl = await waitUntil(
+        () => findScopedCKEditorEl(document),
         { timeoutMs: 8000, optional: true, isAborted: ctx.isAborted }
       );
-      if (editor) editor.setData(payload.descriptionHtml);
+      if (editorEl) setCKEditorHtml(document, payload.descriptionHtml);
     }
     const tags = await resolveV3TagList(payload, ctx);
     await injectV3Tags(tags, (m) => logStep(ctx, m), ctx.isAborted);
@@ -2263,8 +2365,7 @@ const STORE_KEYS = {
     }
     await fillProfileDrawerImages(drawer, files, ctx);
     if (payload.profileDescriptionHtml) {
-      const editor = findScopedCKEditor(drawer);
-      if (editor) editor.setData(payload.profileDescriptionHtml);
+      setCKEditorHtml(drawer, payload.profileDescriptionHtml);
     }
     const saveBtn = await waitUntil(
       () => findButtonByText(/^\s*save\s*$/i, drawer, { enabledOnly: true }),
@@ -2300,10 +2401,10 @@ const STORE_KEYS = {
         { timeoutMs: 6000, intervalMs: 200, optional: true, isAborted: ctx.isAborted }
       );
     }
-    const radioRe = mode === "14d_exclusive"
-      ? /^14-Day Exclusive First Release/i
-      : /^Exclusive model\b/i;
-    selectRadioByLabel(radioRe, document);
+    await waitUntil(
+      () => selectExclusiveProgramCard(mode, document),
+      { timeoutMs: 5000, intervalMs: 200, optional: true, isAborted: ctx.isAborted }
+    );
     await sleep(200);
   }
 
@@ -2311,7 +2412,10 @@ const STORE_KEYS = {
     if (pub.linkCommunityPost && pub.communityPost) {
       toggleMuiSwitchByLabel(/Link a community post/i, true, document);
       const area = await waitUntil(
-        () => findControlNearLabel(/Link a community post/i, "textarea", document, 6),
+        () => findControlNearLabel(/Link a community post/i, "textarea", document, 6)
+          || findVisibleInputByPlaceholder(
+            /Share the story of this model/i, document, "textarea"
+          ),
         { timeoutMs: 5000, intervalMs: 200, optional: true, isAborted: ctx.isAborted }
       );
       if (area) setNativeInputValue(area, String(pub.communityPost).slice(0, MAX_POST_LEN));
@@ -2380,7 +2484,7 @@ const STORE_KEYS = {
 
   // --- Studio Publish Bridge Client (http://127.0.0.1:8010/api/mw/*) ---
   const MW_URL_PREFIX = "https://makerworld.com/";
-  const MUA_CLIENT_VERSION = "4.0.1";
+  const MUA_CLIENT_VERSION = "4.0.2";
 
   function buildStudioUrl(path) {
     const raw = String(path || "");
@@ -3700,8 +3804,8 @@ const STORE_KEYS = {
       } catch (e) { appendLog(`Fill error: ${e.message}`); }
     });
     const fillDesc = makeBtn("Fill Description", "", () => {
-      const ed = findScopedCKEditor(document);
-      if (ed) { ed.setData(markdownToEditorHtml(getCopy().description || "")); appendLog("Filled description."); }
+      const html = markdownToEditorHtml(getCopy().description || "");
+      if (setCKEditorHtml(document, html)) appendLog("Filled description.");
       else appendLog("Description editor not found.");
     });
     const fillBom = makeBtn("Fill Default BOM", "", async () => {
@@ -3740,7 +3844,7 @@ const STORE_KEYS = {
     const head = makeEl("div", "mua-head");
     const left = makeEl("div", "mua-row");
     const stepPill = makeEl("span", "mua-step", "Idle");
-    left.append(makeEl("span", "mua-head-title", "MUA v4.0.1"), stepPill);
+    left.append(makeEl("span", "mua-head-title", "MUA v4.0.2"), stepPill);
     const collapseBtn = makeBtn("-", "", () => {
       const hidden = body.classList.toggle("mua-hidden");
       tabBar.classList.toggle("mua-hidden", hidden);
@@ -3784,23 +3888,40 @@ const STORE_KEYS = {
     return /\/my\/creator-center\/(?:upload|publish-manage)/i.test(p) || /\/my\/models\//i.test(p);
   }
 
+  function patchHistoryObj(hist, onChange) {
+    if (!hist) return;
+    try {
+      const origPush = hist.pushState;
+      const origReplace = hist.replaceState;
+      if (typeof origPush === "function") {
+        hist.pushState = function (...args) {
+          const ret = origPush.apply(this, args);
+          setTimeout(onChange, 120);
+          return ret;
+        };
+      }
+      if (typeof origReplace === "function") {
+        hist.replaceState = function (...args) {
+          const ret = origReplace.apply(this, args);
+          setTimeout(onChange, 120);
+          return ret;
+        };
+      }
+    } catch {}
+  }
+
   function hookHistoryRouteChanges(onChange) {
-    const origPush = window.history.pushState;
-    const origReplace = window.history.replaceState;
-    if (typeof origPush === "function") {
-      window.history.pushState = function (...args) {
-        const ret = origPush.apply(this, args);
-        setTimeout(onChange, 120);
-        return ret;
-      };
-    }
-    if (typeof origReplace === "function") {
-      window.history.replaceState = function (...args) {
-        const ret = origReplace.apply(this, args);
-        setTimeout(onChange, 120);
-        return ret;
-      };
-    }
+    patchHistoryObj(window.history, onChange);
+    try {
+      if (
+        typeof unsafeWindow !== "undefined" &&
+        unsafeWindow &&
+        unsafeWindow.history &&
+        unsafeWindow.history !== window.history
+      ) {
+        patchHistoryObj(unsafeWindow.history, onChange);
+      }
+    } catch {}
     window.addEventListener("popstate", () => setTimeout(onChange, 120));
   }
 

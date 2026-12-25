@@ -8,6 +8,7 @@
 
   const BOM_DEFAULT_SPOOL_RE = /filament\s*with\s*spool/i;
   const BOM_REFILL_RE = /refill/i;
+  const BOM_MULTIPACK_RE = /\b10\s*pack\b|\*\s*10\b/i;
 
   function isOwnUi(el) {
     return Boolean(el && el.closest && el.closest(`#${ROOT_ID}`));
@@ -34,12 +35,25 @@
     );
   }
 
-  function findVisibleInputByPlaceholder(subRe, scope) {
+  function findVisibleTextMatch(regex, roots) {
+    for (const el of Array.isArray(roots) ? roots : []) {
+      if (!el || !isVisible(el)) continue;
+      const txt = typeof el.innerText === "string" ? el.innerText : (el.textContent || "");
+      const hit = regex.exec(txt);
+      if (!hit) continue;
+      const start = Math.max(0, hit.index - 40);
+      const end = Math.min(txt.length, hit.index + hit[0].length + 80);
+      return txt.slice(start, end).replace(/\s+/g, " ").trim();
+    }
+    return "";
+  }
+
+  function findVisibleInputByPlaceholder(subRe, scope, selector = "input") {
     const root = scope || document;
-    for (const inp of root.querySelectorAll("input")) {
-      if (!isVisible(inp)) continue;
-      const ph = String(inp.getAttribute("placeholder") || inp.placeholder || "");
-      if (ph && subRe.test(ph)) return inp;
+    for (const el of root.querySelectorAll(selector || "input")) {
+      if (!isVisible(el)) continue;
+      const ph = String(el.getAttribute("placeholder") || el.placeholder || "");
+      if (ph && subRe.test(ph)) return el;
     }
     return null;
   }
@@ -224,7 +238,7 @@
 
   function findDrawerElement() {
     const candidates = document.querySelectorAll(
-      '[role="dialog"], .MuiDrawer-paper, [class*="drawer" i], .semi-sidesheet, aside'
+      '.MuiDrawer-paper, [role="dialog"], [class*="drawer" i], .semi-sidesheet'
     );
     for (const el of candidates) {
       if (!isVisible(el)) continue;
@@ -247,18 +261,45 @@
     return null;
   }
 
-  function findScopedCKEditor(scope) {
+  function findScopedCKEditorEl(scope) {
     const root = scope || document;
     const drawer = root === document ? findDrawerElement() : null;
-    const editables = root.querySelectorAll(".ck-editor__editable");
-    for (const el of editables) {
+    for (const el of root.querySelectorAll(".ck-editor__editable")) {
       if (!isVisible(el)) continue;
       if (drawer && drawer.contains(el)) continue;
-      if (el.ckeditorInstance && typeof el.ckeditorInstance.setData === "function") {
-        return el.ckeditorInstance;
-      }
+      return el;
     }
     return null;
+  }
+
+  function findScopedCKEditor(scope) {
+    const el = findScopedCKEditorEl(scope);
+    if (el && el.ckeditorInstance && typeof el.ckeditorInstance.setData === "function") {
+      return el.ckeditorInstance;
+    }
+    return null;
+  }
+
+  function setCKEditorHtml(scope, html) {
+    const content = String(html == null ? "" : html);
+    const inst = findScopedCKEditor(scope);
+    if (inst) {
+      inst.setData(content);
+      return true;
+    }
+    const el = findScopedCKEditorEl(scope);
+    if (!el) return false;
+    el.focus();
+    try {
+      document.execCommand("selectAll", false, null);
+    } catch {}
+    const dt = new DataTransfer();
+    dt.setData("text/html", content);
+    dt.setData("text/plain", content.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
+    el.dispatchEvent(new ClipboardEvent("paste", {
+      bubbles: true, cancelable: true, clipboardData: dt
+    }));
+    return true;
   }
 
   function findDialogByText(textRe) {
@@ -344,6 +385,14 @@
     return set;
   }
 
+  function getV3TagCount() {
+    const el = findSmallestMatchingElement(/tags\s*\(\s*\d+\s*\/\s*\d+\s*\)/i, document);
+    if (!el) return null;
+    const txt = el.innerText || el.textContent || "";
+    const match = /\(\s*(\d+)\s*\/\s*\d+\s*\)/.exec(txt);
+    return match ? Number(match[1]) : null;
+  }
+
   function dispatchEnterKey(el) {
     for (const type of ["keydown", "keypress", "keyup"]) {
       el.dispatchEvent(new KeyboardEvent(type, {
@@ -355,15 +404,15 @@
   async function injectSingleTag(input, tag, isAborted) {
     input.focus();
     setNativeInputValue(input, tag);
-    await sleep(200);
+    await waitUntil(
+      () => document.querySelector('[role="listbox"] [role="option"]'),
+      { timeoutMs: 1200, intervalMs: 150, optional: true, isAborted }
+    );
     if (isAborted && isAborted()) throw new Error("Aborted");
     const exactRe = new RegExp(`^\\s*${escapeRegExp(tag)}\\s*(?:\\(\\d+\\))?\\s*$`, "i");
     const opt = findMatchingListboxOption(exactRe);
-    if (opt) {
-      opt.click();
-    } else {
-      dispatchEnterKey(input);
-    }
+    if (opt) opt.click();
+    else dispatchEnterKey(input);
     await sleep(220);
   }
 
@@ -376,15 +425,19 @@
       { timeoutMs: 10000, label: "Tags input not found", isAborted }
     );
     const existing = getExistingTagTexts(document);
+    let count = getV3TagCount();
+    let cur = count === null ? existing.size : count;
     let added = 0;
     for (const tag of list) {
       if (isAborted && isAborted()) throw new Error("Aborted");
-      if (existing.size + added >= MAX_V3_TAGS) break;
+      if (isDisabledEl(input) || cur >= MAX_V3_TAGS) break;
       if (existing.has(tag.toLowerCase())) continue;
       await injectSingleTag(input, tag, isAborted);
       existing.add(tag.toLowerCase());
       added += 1;
-      if (logFn) logFn(`Tag added (${existing.size}/${MAX_V3_TAGS}): ${tag}`);
+      count = getV3TagCount();
+      cur = count === null ? cur + 1 : count;
+      if (logFn) logFn(`Tag added (${cur}/${MAX_V3_TAGS}): ${tag}`);
     }
     return added;
   }
@@ -399,20 +452,28 @@
     return null;
   }
 
-  function findMatchingCascaderOption(item) {
-    const codeRe = new RegExp(`\\b${escapeRegExp(item.code)}\\b`, "i");
-    const spoolRe = item.spoolRe || BOM_DEFAULT_SPOOL_RE;
-    const labels = document.querySelectorAll(".semi-cascader-option-label");
-    for (const lbl of labels) {
+  function collectCascaderRowsForSku(code) {
+    const codeRe = new RegExp(`\\(\\s*${escapeRegExp(code)}\\s*\\)`, "i");
+    const out = [];
+    for (const lbl of document.querySelectorAll(".semi-cascader-option-label")) {
       if (!isVisible(lbl)) continue;
       const row = lbl.closest(".semi-cascader-option") || lbl.parentElement || lbl;
       const txt = (row.innerText || row.textContent || "").trim();
-      if (!codeRe.test(txt)) continue;
-      if (BOM_REFILL_RE.test(txt)) continue;
-      if (!spoolRe.test(txt)) continue;
-      return row.querySelector('input[type="checkbox"], .semi-checkbox') || lbl;
+      if (!codeRe.test(txt) || BOM_MULTIPACK_RE.test(txt)) continue;
+      out.push({ row, lbl, txt });
     }
-    return null;
+    return out;
+  }
+
+  function findMatchingCascaderOption(item) {
+    // Prefer "Filament with spool"; fall back to Refill when absent (e.g. SKU 11500).
+    const rows = collectCascaderRowsForSku(item.code);
+    if (!rows.length) return null;
+    const spoolRe = item.spoolRe || BOM_DEFAULT_SPOOL_RE;
+    const spoolHit = rows.find((e) => !BOM_REFILL_RE.test(e.txt) && spoolRe.test(e.txt));
+    if (spoolHit) return { row: spoolHit.row, clickEl: spoolHit.lbl, variant: "spool" };
+    const refillHit = rows.find((e) => BOM_REFILL_RE.test(e.txt)) || rows[0];
+    return { row: refillHit.row, clickEl: refillHit.lbl, variant: "refill" };
   }
 
   function isElementChecked(target) {
@@ -429,16 +490,18 @@
     searchInput.click();
     searchInput.focus();
     setNativeInputValue(searchInput, String(item.code || "").trim());
-    const target = await waitUntil(
+    let match = await waitUntil(
       () => findMatchingCascaderOption(item),
       { timeoutMs: 6000, intervalMs: 200, optional: true, isAborted }
     );
-    if (!target) return false;
-    if (!isElementChecked(target)) {
-      target.click();
+    if (!match) return "";
+    await sleep(150);
+    match = findMatchingCascaderOption(item) || match;
+    if (!isElementChecked(match.row)) {
+      match.clickEl.click();
       await sleep(250);
     }
-    return true;
+    return match.variant;
   }
 
   function dedupeBomItems(bomList) {
@@ -466,12 +529,12 @@
     let matched = 0;
     for (const item of unique) {
       if (isAborted && isAborted()) throw new Error("Aborted");
-      const ok = await selectCascaderSku(item, isAborted);
-      if (ok) {
+      const variant = await selectCascaderSku(item, isAborted);
+      if (variant) {
         matched += 1;
-        if (logFn) logFn(`BOM selected: ${item.code} (${item.label || "spool"})`);
+        if (logFn) logFn(`BOM selected: ${item.code} (${variant})`);
       } else if (logFn) {
-        logFn(`BOM SKU not matched (Filament with spool): ${item.code}`);
+        logFn(`BOM SKU not matched: ${item.code}`);
       }
     }
     const confirmBtn = findButtonByText(/^\s*confirm\s*$/i, document, { enabledOnly: true });
@@ -502,6 +565,22 @@
       : Boolean(sw.checked);
     if (isChecked !== Boolean(wantChecked)) sw.click();
     return true;
+  }
+
+  function selectExclusiveProgramCard(mode, scope) {
+    const root = scope || document;
+    const targetRe = mode === "14d_exclusive"
+      ? /^14-Day Exclusive First Release\b/i
+      : /^Exclusive model\b/i;
+    for (const btn of root.querySelectorAll("button")) {
+      if (!isVisible(btn) || btn.hasAttribute("aria-expanded")) continue;
+      const txt = (btn.innerText || btn.textContent || "").trim();
+      if (txt && targetRe.test(txt)) {
+        btn.click();
+        return true;
+      }
+    }
+    return selectRadioByLabel(targetRe, root);
   }
 
   function selectRadioByLabel(labelRe, scope) {

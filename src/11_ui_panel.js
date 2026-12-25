@@ -600,8 +600,8 @@
       } catch (e) { appendLog(`Fill error: ${e.message}`); }
     });
     const fillDesc = makeBtn("Fill Description", "", () => {
-      const ed = findScopedCKEditor(document);
-      if (ed) { ed.setData(markdownToEditorHtml(getCopy().description || "")); appendLog("Filled description."); }
+      const html = markdownToEditorHtml(getCopy().description || "");
+      if (setCKEditorHtml(document, html)) appendLog("Filled description.");
       else appendLog("Description editor not found.");
     });
     const fillBom = makeBtn("Fill Default BOM", "", async () => {
@@ -640,7 +640,7 @@
     const head = makeEl("div", "mua-head");
     const left = makeEl("div", "mua-row");
     const stepPill = makeEl("span", "mua-step", "Idle");
-    left.append(makeEl("span", "mua-head-title", "MUA v4.0.1"), stepPill);
+    left.append(makeEl("span", "mua-head-title", "MUA v4.0.2"), stepPill);
     const collapseBtn = makeBtn("-", "", () => {
       const hidden = body.classList.toggle("mua-hidden");
       tabBar.classList.toggle("mua-hidden", hidden);
